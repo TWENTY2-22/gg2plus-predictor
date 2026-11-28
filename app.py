@@ -1,3 +1,4 @@
+import base64
 import glob
 import io
 import os
@@ -105,6 +106,244 @@ def _secret(name, default=""):
 
 SDB_KEY = _secret("SPORTSDB_KEY", "3") or "3"
 AF_KEY = _secret("APIFOOTBALL_KEY", "")
+GH_TOKEN = _secret("GITHUB_TOKEN", "")
+GH_REPO = _secret("GITHUB_REPO", "TWENTY2-22/gg2plus-predictor") or "TWENTY2-22/gg2plus-predictor"
+GH_BRANCH = _secret("GITHUB_BRANCH", "data") or "data"
+GH_ON = bool(GH_TOKEN)
+
+
+# ---------------- GitHub backup (saved picks survive restarts) ----------------
+@st.cache_resource
+def _store():
+    return {"sha": {}, "blocked": False, "branch_ok": False, "err": "", "last": ""}
+
+
+def _why(code):
+    return {
+        401: "GitHub rejected the token (401). Check GITHUB_TOKEN in Secrets.",
+        403: "The token has no write permission (403). Set Contents to Read and write.",
+        404: "Repository not found, or the token has no access to it (404). "
+             "Check GITHUB_REPO and the token's repository.",
+        422: "GitHub refused the save (422).",
+    }.get(code, f"GitHub error {code}.")
+
+
+def _gh(method, path="", accept="application/vnd.github+json", **kw):
+    url = f"https://api.github.com/repos/{GH_REPO}" + (f"/{path}" if path else "")
+    headers = {"Authorization": f"Bearer {GH_TOKEN}", "Accept": accept,
+               "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "gg-predictor"}
+    return requests.request(method, url, headers=headers, timeout=20, **kw)
+
+
+def gh_branch_ready():
+    s = _store()
+    if s["branch_ok"]:
+        return True
+    try:
+        repo = _gh("GET")
+        if repo.status_code != 200:
+            s["err"] = _why(repo.status_code)
+            return False
+        r = _gh("GET", f"branches/{GH_BRANCH}")
+        if r.status_code == 200:
+            s["branch_ok"] = True
+            return True
+        if r.status_code == 404:
+            base = repo.json().get("default_branch", "main")
+            ref = _gh("GET", f"git/ref/heads/{base}")
+            if ref.status_code != 200:
+                s["err"] = _why(ref.status_code)
+                return False
+            sha = ref.json()["object"]["sha"]
+            c = _gh("POST", "git/refs",
+                    json={"ref": f"refs/heads/{GH_BRANCH}", "sha": sha})
+            if c.status_code in (200, 201):
+                s["branch_ok"] = True
+                return True
+            s["err"] = _why(c.status_code)
+            return False
+        s["err"] = _why(r.status_code)
+    except Exception as e:
+        s["err"] = f"Could not reach GitHub ({type(e).__name__})."
+    return False
+
+
+def gh_read(name):
+    """Returns (object, sha, ok). ok is False if GitHub could not be read."""
+    s = _store()
+    try:
+        r = _gh("GET", f"contents/data/{name}", params={"ref": GH_BRANCH})
+        if r.status_code == 404:
+            return None, None, True
+        if r.status_code != 200:
+            s["err"] = _why(r.status_code)
+            return None, None, False
+        d = r.json()
+        sha = d.get("sha")
+        if d.get("content"):
+            raw = base64.b64decode(d["content"])
+        else:
+            r2 = _gh("GET", f"contents/data/{name}", params={"ref": GH_BRANCH},
+                     accept="application/vnd.github.raw+json")
+            if r2.status_code != 200:
+                s["err"] = _why(r2.status_code)
+                return None, sha, False
+            raw = r2.content
+        return json.loads(raw), sha, True
+    except Exception as e:
+        s["err"] = f"Could not read from GitHub ({type(e).__name__})."
+        return None, None, False
+
+
+def gh_write(name, obj):
+    if not GH_ON:
+        return False
+    s = _store()
+    if s["blocked"] or not gh_branch_ready():
+        return False
+    body_text = base64.b64encode(
+        json.dumps(obj, separators=(",", ":")).encode()).decode()
+    for _ in range(2):
+        sha = s["sha"].get(name)
+        if sha is None:
+            _, sha, ok = gh_read(name)
+            if not ok:
+                return False
+        body = {"message": f"update {name}", "content": body_text, "branch": GH_BRANCH}
+        if sha:
+            body["sha"] = sha
+        try:
+            r = _gh("PUT", f"contents/data/{name}", json=body)
+        except Exception as e:
+            s["err"] = f"Could not save to GitHub ({type(e).__name__})."
+            return False
+        if r.status_code in (200, 201):
+            s["sha"][name] = r.json()["content"]["sha"]
+            s["last"] = time.strftime("%d %b %H:%M UTC", time.gmtime())
+            s["err"] = ""
+            return True
+        if r.status_code in (409, 422):
+            s["sha"].pop(name, None)
+            continue
+        s["err"] = _why(r.status_code)
+        return False
+    return False
+
+
+def gh_test():
+    if not GH_ON:
+        return "No GITHUB_TOKEN in Secrets yet."
+    s = _store()
+    s["err"] = ""
+    if not gh_branch_ready():
+        return f"❌ Could not open the '{GH_BRANCH}' branch. {s['err']}"
+    _, _, ok = gh_read("history.json")
+    if ok:
+        s["blocked"] = False
+    if gh_write("status.json", {"tested": time.strftime("%d %b %H:%M UTC", time.gmtime())}):
+        return f"✅ Connected. Picks are saved to the '{GH_BRANCH}' branch."
+    return f"❌ Could not save. {s['err']}"
+
+
+# ---------------- Saved files (local copy + GitHub backup) ----------------
+def _local_read(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _local_write(path, data):
+    try:
+        with open(path, "w") as f:
+            json.dump(data, f)
+    except Exception:
+        pass
+
+
+def _load_any(path, name, default):
+    got = _local_read(path)
+    if got is not None:
+        return got
+    if GH_ON:
+        s = _store()
+        obj, sha, ok = gh_read(name)
+        if ok and obj is not None:
+            s["sha"][name] = sha
+            _local_write(path, obj)
+            return obj
+        if not ok:
+            s["blocked"] = True   # never overwrite GitHub with an empty list
+    return default
+
+
+def load_history():
+    return _load_any(HIST_PATH, "history.json", [])
+
+
+def save_history(h):
+    _local_write(HIST_PATH, h)
+    gh_write("history.json", h)
+
+
+def load_snap():
+    return _load_any(SNAP_PATH, "snap.json", {})
+
+
+def save_snap(s):
+    cutoff = (pd.Timestamp.today().normalize() - 45 * ONE_DAY).strftime("%Y-%m-%d")
+    s = {k: v for k, v in s.items() if k >= cutoff}
+    _local_write(SNAP_PATH, s)
+    gh_write("snap.json", s)
+
+
+def add_history(entries):
+    hist = load_history()
+    index = {e["key"]: e for e in hist}
+    changed = False
+    for e in entries:
+        old = index.get(e["key"])
+        if old is None:
+            hist.append(e)
+            index[e["key"]] = e
+            changed = True
+        elif e.get("score") and not old.get("score"):
+            old["score"] = e["score"]
+            changed = True
+    if changed:
+        save_history(hist)
+
+
+def sync_from_github():
+    s = _store()
+    h, hs, ok1 = gh_read("history.json")
+    sn, ss, ok2 = gh_read("snap.json")
+    if not (ok1 and ok2):
+        return f"Could not reach GitHub. {s['err']}"
+    s["blocked"] = False
+    if hs:
+        s["sha"]["history.json"] = hs
+    if ss:
+        s["sha"]["snap.json"] = ss
+    n = 0
+    if h:
+        local = load_history()
+        idx = {e["key"]: e for e in local}
+        for e in h:
+            old = idx.get(e["key"])
+            if old is None:
+                local.append(e)
+                n += 1
+            elif e.get("score") and not old.get("score"):
+                old["score"] = e["score"]
+        save_history(local)
+    if sn:
+        local_s = load_snap()
+        for iso, e in sn.items():
+            local_s[iso] = e        # the saved (locked) list wins
+        save_snap(local_s)
+    return f"Loaded from GitHub: {n} new history rows."
 
 
 # ---------------- Helpers ----------------
@@ -143,6 +382,45 @@ def result_icon(score, k):
     return "✅" if h >= k and a >= k else "❌"
 
 
+# ---------------- Honest percentages (calibration) ----------------
+# The raw model is over-confident. Chances are pulled toward the real average:
+# about 52% for GG and 13% for GG2+. With 40+ finished picks in History, the
+# amount of pulling is learned from your own results.
+CAL_DEFAULT = {"gg1": (26.0, 0.5), "gg2": (6.5, 0.5)}   # shown = a + b * raw
+CAL_CAP = {"gg1": 72.0, "gg2": 40.0}
+
+
+def fit_calibration(hist):
+    cal = dict(CAL_DEFAULT)
+    rows = []
+    for e in hist:
+        sc = e.get("score")
+        if not sc:
+            continue
+        try:
+            h, a = (int(x) for x in str(sc).split("-"))
+            rows.append((float(e["gg1"]), float(e["gg2"]), h, a))
+        except Exception:
+            continue
+    n = len(rows)
+    if n >= 40:
+        arr = np.array(rows, dtype=float)
+        for key, idx, k in (("gg1", 0, 1), ("gg2", 1, 2)):
+            x = arr[:, idx]
+            y = ((arr[:, 2] >= k) & (arr[:, 3] >= k)).astype(float) * 100
+            if x.std() > 1e-6:
+                b = float(np.cov(x, y, bias=True)[0, 1] / x.var())
+                b = min(max(b, 0.15), 1.0)
+                cal[key] = (float(y.mean() - b * x.mean()), b)
+    return cal, n
+
+
+@lru_cache(maxsize=200000)
+def raw_prob(lh, la, k):
+    return prob_k(lh, la, k) * 100
+
+
+# ---------------- Ratings from the results files ----------------
 @st.cache_data
 def load_results():
     frames = []
@@ -246,8 +524,8 @@ def file_lams(h, a):
     else:
         avg_h = (strengths[hd][2] + strengths[ad][2]) / 2
         avg_a = (strengths[hd][3] + strengths[ad][3]) / 2
-    return (float(np.clip(att_h * def_a * avg_h, 0.35, 3.2)),
-            float(np.clip(att_a * def_h * avg_a, 0.25, 2.8)))
+    return (float(np.clip(att_h * def_a * avg_h, 0.35, 3.0)),
+            float(np.clip(att_a * def_h * avg_a, 0.25, 2.6)))
 
 
 # ---------------- Name matching ----------------
@@ -692,10 +970,11 @@ def merge_games(a, b):
 
 
 def stats_of(games):
+    """Team form, pulled strongly toward the average so a few games can't mislead."""
     g = games[-12:]
     if len(g) < 4:
         return None
-    n, k = len(g), 3
+    n, k = len(g), 8
     sc = sum(x[1] for x in g)
     co = sum(x[2] for x in g)
     return ((sc + k * BASE_RATE) / (n + k), (co + k * BASE_RATE) / (n + k), n)
@@ -738,8 +1017,8 @@ def lookup(key, bucket):
 
 
 def live_lams(sh, sa):
-    return (float(np.clip((sh[0] + sa[1]) / 2 * 1.08, 0.35, 3.2)),
-            float(np.clip((sa[0] + sh[1]) / 2 * 0.95, 0.25, 2.8)))
+    return (float(np.clip((sh[0] + sa[1]) / 2 * 1.08, 0.40, 2.6)),
+            float(np.clip((sa[0] + sh[1]) / 2 * 0.95, 0.30, 2.3)))
 
 
 def team_stats(src, tid, name, fb=True):
@@ -752,55 +1031,6 @@ def team_stats(src, tid, name, fb=True):
     if s or not fb:
         return s
     return lookup((name, is_women(name)), BUCKET)[0]
-
-
-# ---------------- Saved files ----------------
-def _load(path, default):
-    try:
-        with open(path) as f:
-            return json.load(f)
-    except Exception:
-        return default
-
-
-def _save(path, data):
-    try:
-        with open(path, "w") as f:
-            json.dump(data, f)
-    except Exception:
-        pass
-
-
-def load_history():
-    return _load(HIST_PATH, [])
-
-
-def save_history(h):
-    _save(HIST_PATH, h)
-
-
-def load_snap():
-    return _load(SNAP_PATH, {})
-
-
-def save_snap(s):
-    _save(SNAP_PATH, s)
-
-
-def add_history(entries):
-    hist = load_history()
-    index = {e["key"]: e for e in hist}
-    changed = False
-    for e in entries:
-        old = index.get(e["key"])
-        if old is None:
-            hist.append(e)
-            changed = True
-        elif e.get("score") and not old.get("score"):
-            old["score"] = e["score"]
-            changed = True
-    if changed:
-        save_history(hist)
 
 
 def check_results(hist):
@@ -895,14 +1125,28 @@ def parse_matches(txt):
     return out
 
 
-# ---------------- Sidebar ----------------
+# ---------------- Calibration and sidebar ----------------
+CAL, N_CAL = fit_calibration(load_history())
+
+
+def cal_pct(raw, key):
+    a, b = CAL[key]
+    return float(np.clip(a + b * float(raw), 1.0, CAL_CAP[key]))
+
+
 with st.sidebar:
     st.header("Settings")
     min2 = st.slider("GG2+ is strong from (%)", 8, 30, 14)
     min1 = st.slider("GG is strong from (%)", 30, 80, 50)
+    reliable = st.checkbox("Reliable leagues only (full-season ratings)", value=True)
     st.caption(f"Scanning {len(all_slugs(BUCKET))} ESPN leagues")
     st.caption("Other sources: TheSportsDB ✅ · API-Football "
                + ("✅" if AF_KEY else "⚪ (no key added)"))
+    st.caption("Saved picks: " + ("GitHub backup ✅" if GH_ON
+                                  else "⚪ local only (lost on restart)"))
+    st.caption(f"Chances adjusted using {N_CAL} past results"
+               if N_CAL >= 40 else
+               f"Chances use the default adjustment ({N_CAL} of 40 results needed to learn it)")
 
 CFG2 = st.column_config.ProgressColumn("GG2+ %", min_value=0, max_value=100,
                                        format="%.1f%%")
@@ -912,8 +1156,10 @@ CFG1 = st.column_config.ProgressColumn("GG %", min_value=0, max_value=100,
 
 def add_chances(df):
     df = df.copy()
-    df["GG2+ %"] = [round(prob_k(a, b, 2) * 100, 1) for a, b in zip(df["lh"], df["la"])]
-    df["GG %"] = [round(prob_k(a, b, 1) * 100, 1) for a, b in zip(df["lh"], df["la"])]
+    df["raw2"] = [round(raw_prob(a, b, 2), 1) for a, b in zip(df["lh"], df["la"])]
+    df["raw1"] = [round(raw_prob(a, b, 1), 1) for a, b in zip(df["lh"], df["la"])]
+    df["GG2+ %"] = [round(cal_pct(x, "gg2"), 1) for x in df["raw2"]]
+    df["GG %"] = [round(cal_pct(x, "gg1"), 1) for x in df["raw1"]]
     df["Exp. goals"] = [f"{a:.1f} - {b:.1f}" for a, b in zip(df["lh"], df["la"])]
     return df
 
@@ -963,8 +1209,8 @@ def rate_day(day_fx):
             "Match": f"{r['HomeTeam']} v {r['AwayTeam']}",
             "Home": r["HomeTeam"], "Away": r["AwayTeam"],
             "Competition": r["Comp"], "lh": float(lh), "la": float(la),
-            "gg2": round(prob_k(lh, la, 2) * 100, 1),
-            "gg1": round(prob_k(lh, la, 1) * 100, 1),
+            "gg2": round(raw_prob(lh, la, 2), 1),
+            "gg1": round(raw_prob(lh, la, 1), 1),
             "Data": src, "hid": r["hid"], "pre": r["state"] == "pre",
             "locked": stamp, "src": r["src"]})
     return rows
@@ -1058,11 +1304,16 @@ with tab_slip:
             top = df_slip.sort_values(col, ascending=False).head(7).copy()
             top["Verdict"] = np.where(top[col] >= mn, "Strong", "Weak")
             st.dataframe(top[["Match", "GG2+ %", "GG %", "Score", "GG2+ result",
-                              "GG result", "Verdict"]],
+                              "GG result", "Verdict", "Data"]],
                          hide_index=True, use_container_width=True,
                          column_config={"GG2+ %": CFG2, "GG %": CFG1})
             if (top["Verdict"] == "Strong").sum() == 0:
                 st.info(f"None reach {mn}% for {rank}. Skipping is reasonable.")
+            n_live = int((top["Data"] != "League files").sum())
+            if n_live:
+                st.caption(f"{n_live} of these use 'Live results' (only the last ~12 "
+                           "games of each team), which is less reliable than "
+                           "'League files'.")
             played = int((df_slip["Score"] != "").sum())
             st.caption(f"{len(rows)} of {len(pairs)} matches rated. "
                        f"{played} already played, with scores shown. "
@@ -1080,8 +1331,9 @@ with tab_slip:
                         "key": f"Slip|{TODAY_ISO}|{r['Match']}", "saved": TODAY_ISO,
                         "match_date": TODAY_ISO, "source": "Slip", "comp": "Slip",
                         "home": r["Home"], "away": r["Away"],
-                        "gg2": float(r["GG2+ %"]), "gg1": float(r["GG %"]),
+                        "gg2": float(r["raw2"]), "gg1": float(r["raw1"]),
                         "picked": ", ".join(sorted(picked[r["Match"]])),
+                        "data": r["Data"],
                         "hid": r["hid"], "score": r["Score"] or None})
             add_history(entries)
         if unrated:
@@ -1147,8 +1399,8 @@ with tab_daily:
         st.info("No rated matches for this period. Try a different period.")
     else:
         df_d = pd.DataFrame(drows)
-        df_d["GG2+ %"] = df_d["gg2"]
-        df_d["GG %"] = df_d["gg1"]
+        df_d["GG2+ %"] = [round(cal_pct(x, "gg2"), 1) for x in df_d["gg2"]]
+        df_d["GG %"] = [round(cal_pct(x, "gg1"), 1) for x in df_d["gg1"]]
         df_d["Exp. goals"] = [f"{a:.1f} - {b:.1f}" for a, b in zip(df_d["lh"], df_d["la"])]
         df_d["GG2+ result"] = [result_icon(s, 2) for s in df_d["Score"]]
         df_d["GG result"] = [result_icon(s, 1) for s in df_d["Score"]]
@@ -1159,6 +1411,10 @@ with tab_daily:
         only_strong = c3.checkbox("Strong only", value=True)
 
         view = df_d.copy()
+        hidden = 0
+        if reliable:
+            hidden = int((view["Data"] != "League files").sum())
+            view = view[view["Data"] == "League files"]
         if only_strong:
             view = view[(view["GG2+ %"] >= min2) | (view["GG %"] >= min1)]
         view = view.sort_values("iso" if sort_by == "Date" else sort_by,
@@ -1168,16 +1424,23 @@ with tab_daily:
 
         if view.empty:
             st.info("No strong matches for this period. Untick 'Strong only' "
-                    "to see everything. Skipping is reasonable.")
+                    "to see everything"
+                    + (", or untick 'Reliable leagues only' in the sidebar"
+                       if reliable else "")
+                    + ". Skipping is reasonable.")
         else:
             st.dataframe(view[["Match", "GG2+ %", "GG %", "Score", "GG2+ result",
-                               "GG result", "Date", "Competition", "Exp. goals"]],
+                               "GG result", "Date", "Competition", "Data",
+                               "Exp. goals"]],
                          hide_index=True, use_container_width=True,
                          column_config={"GG2+ %": CFG2, "GG %": CFG1})
 
         locked = sorted({r["locked"] for r in drows})
         st.caption(f"{len(df_d)} matches. 🔒 Picks locked at {', '.join(locked)} (UTC). "
                    "They stay the same all day, and only the scores update.")
+        if reliable and hidden:
+            st.caption(f"{hidden} matches from smaller leagues are hidden because "
+                       "'Reliable leagues only' is on (sidebar).")
         if df_d["rough"].any():
             st.caption("Some days were first opened after their matches, so those "
                        "chances are rough, not true pre-match numbers.")
@@ -1194,8 +1457,9 @@ with tab_daily:
                     "key": f"Daily|{r['iso']}|{r['Match']}", "saved": TODAY_ISO,
                     "match_date": r["iso"], "source": "Daily",
                     "comp": r["Competition"], "home": r["Home"],
-                    "away": r["Away"], "gg2": float(r["GG2+ %"]),
-                    "gg1": float(r["GG %"]), "picked": ", ".join(tags),
+                    "away": r["Away"], "gg2": float(r["gg2"]),
+                    "gg1": float(r["gg1"]), "picked": ", ".join(tags),
+                    "data": r["Data"],
                     "hid": r["hid"], "score": r["Score"] or None})
         add_history(entries)
 
@@ -1231,10 +1495,15 @@ with tab_hist:
         hdf = pd.DataFrame(hist)
         if "comp" not in hdf.columns:
             hdf["comp"] = ""
+        if "data" not in hdf.columns:
+            hdf["data"] = "Unknown"
+        hdf["data"] = hdf["data"].fillna("Unknown").replace("", "Unknown")
         hdf["Match"] = hdf["home"] + " v " + hdf["away"]
         hdf["Score"] = hdf["score"].fillna("")
         hdf["GG2+ result"] = [result_icon(s, 2) for s in hdf["Score"]]
         hdf["GG result"] = [result_icon(s, 1) for s in hdf["Score"]]
+        hdf["GG2+ %"] = [round(cal_pct(x, "gg2"), 1) for x in hdf["gg2"]]
+        hdf["GG %"] = [round(cal_pct(x, "gg1"), 1) for x in hdf["gg1"]]
         hdf = hdf.sort_values(["match_date", "gg2"], ascending=[False, False])
 
         m1, m2 = st.columns(2)
@@ -1248,14 +1517,15 @@ with tab_hist:
         t_picks, t_perf = st.tabs(["Picks", "📊 Performance"])
 
         with t_picks:
+            disp = hdf.rename(columns={"match_date": "Date", "source": "From",
+                                       "picked": "Picked for", "data": "Data"})
             st.dataframe(
-                hdf.rename(columns={"gg2": "GG2+ %", "gg1": "GG %",
-                                    "match_date": "Date", "source": "From",
-                                    "picked": "Picked for"})[
-                    ["Match", "GG2+ %", "GG %", "Score", "GG2+ result", "GG result",
-                     "Date", "From", "Picked for"]],
+                disp[["Match", "GG2+ %", "GG %", "Score", "GG2+ result", "GG result",
+                      "Date", "From", "Picked for", "Data"]],
                 hide_index=True, use_container_width=True,
                 column_config={"GG2+ %": CFG2, "GG %": CFG1})
+            st.caption("Percentages here are the adjusted ones. Older picks are "
+                       "re-adjusted with the current settings.")
             b2.download_button("⬇️ Download", hdf.to_csv(index=False).encode(),
                                "gg_history.csv", "text/csv", use_container_width=True)
 
@@ -1278,12 +1548,14 @@ with tab_hist:
             st.caption(f"{len(d)} saved matches with a final score. This counts every "
                        "saved match, whichever market it was picked for, so the "
                        "numbers differ a little from the headline hit rates. "
+                       "'Predicted' here is the raw model number, before adjusting. "
                        "Rows with fewer than about 30 matches are mostly luck.")
             if len(d) < 10:
                 st.info("Not enough results yet. Come back once more matches "
                         "have been played and checked.")
             else:
-                p1, p2, p3 = st.tabs(["By chance", "Raise the minimum", "By league"])
+                p1, p2, p3, p4 = st.tabs(["By chance", "Raise the minimum",
+                                          "By league", "By data"])
                 with p1:
                     st.markdown("**GG2+: does a higher chance really hit more?**")
                     st.dataframe(bin_table(d, "gg2", "hit2", GG2_EDGES, GG2_LABELS),
@@ -1318,9 +1590,49 @@ with tab_hist:
                                  hide_index=True, use_container_width=True)
                     st.caption("'Unknown' is older history saved before leagues were "
                                "recorded. 'Slip' is matches from your uploaded slips.")
+                with p4:
+                    g = d.groupby("data").agg(
+                        Matches=("hit1", "size"), GG2_hits=("hit2", "sum"),
+                        GG_hits=("hit1", "sum"), Pred_GG=("gg1", "mean"),
+                        Pred_GG2=("gg2", "mean")).reset_index()
+                    g["GG rate %"] = (g["GG_hits"] / g["Matches"] * 100).round(1)
+                    g["GG predicted %"] = g["Pred_GG"].round(1)
+                    g["GG2+ rate %"] = (g["GG2_hits"] / g["Matches"] * 100).round(1)
+                    g["GG2+ predicted %"] = g["Pred_GG2"].round(1)
+                    g = g.rename(columns={"data": "Data used"})
+                    st.dataframe(g[["Data used", "Matches", "GG rate %",
+                                    "GG predicted %", "GG2+ rate %",
+                                    "GG2+ predicted %"]],
+                                 hide_index=True, use_container_width=True)
+                    st.caption("League files = rated from full seasons of results. "
+                               "Live results = rated from each team's last ~12 games. "
+                               "'Unknown' is older history saved before this was recorded.")
     else:
         st.info("Nothing saved yet. Slip analyses and strong daily picks are "
                 "saved here automatically.")
+
+    with st.expander("☁️ Backup (GitHub)"):
+        gs = _store()
+        if GH_ON:
+            st.write(f"Saving to the '{GH_BRANCH}' branch of {GH_REPO}.")
+            if gs["last"]:
+                st.write(f"Last saved: {gs['last']}")
+            if gs["err"]:
+                st.warning(gs["err"])
+            if gs["blocked"]:
+                st.warning("GitHub could not be read when the app started, so saving "
+                           "to GitHub is paused to protect your old data. Tap "
+                           "'Test connection'.")
+            t1, t2 = st.columns(2)
+            if t1.button("Test connection", use_container_width=True):
+                with st.spinner("Testing..."):
+                    st.info(gh_test())
+            if t2.button("Load from GitHub", use_container_width=True):
+                with st.spinner("Loading..."):
+                    st.info(sync_from_github())
+        else:
+            st.write("No GitHub backup yet. Add GITHUB_TOKEN to the app's Secrets. "
+                     "Until then, saved picks are lost when the app restarts.")
 
     with st.expander("Restore saved history"):
         up_h = st.file_uploader("Upload a downloaded history file (.csv)",
@@ -1335,6 +1647,8 @@ with tab_hist:
                         "match_date": str(r["match_date"]), "source": str(r["source"]),
                         "comp": ("" if "comp" not in old.columns or pd.isna(r.get("comp"))
                                  else str(r["comp"])),
+                        "data": ("" if "data" not in old.columns or pd.isna(r.get("data"))
+                                 else str(r["data"])),
                         "home": str(r["home"]), "away": str(r["away"]),
                         "gg2": float(r["gg2"]), "gg1": float(r["gg1"]),
                         "picked": str(r["picked"]),
@@ -1344,17 +1658,17 @@ with tab_hist:
                 st.success(f"{len(recs)} rows restored. Reload the page to see them.")
             except Exception:
                 st.error("That file could not be read.")
-    st.caption("History and the locked daily picks are kept on the app server. "
-               "They are cleared when the app restarts or when you change the code, "
-               "so download the history regularly.")
+    st.caption("Without the GitHub backup, history and locked daily picks are cleared "
+               "whenever the app restarts, so download the history regularly.")
 
 with st.expander("How it works"):
     st.markdown("""
 **GG2+** means both teams score at least 2 goals each. **GG** means both teams
 score at least 1. The app estimates each team's goals from past results with a
-Poisson model, then works out the chance of each result. Matches and results come
-from every league ESPN lists, plus TheSportsDB and, if a key is added,
-API-Football, all merged together. The first time you open a day, its picks are
-saved and locked, so you always see the same list. These are chances, not
-guarantees.
+Poisson model, then works out the chance of each result. The raw numbers are
+over-confident, so the percentages you see are pulled toward the real average
+(and tuned from your own History once it has 40+ finished picks). Matches and
+results come from every league ESPN lists, plus TheSportsDB and, if a key is
+added, API-Football. The first time you open a day, its picks are saved and
+locked. These are chances, not guarantees.
 """)
