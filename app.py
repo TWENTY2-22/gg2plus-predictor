@@ -99,11 +99,36 @@ ONE_DAY = pd.Timedelta(days=1)
 REAL = ["League files", "Live results"]
 
 
+def _clean_secret(v):
+    return str(v).strip().strip('"').strip("'").strip()
+
+
 def _secret(name, default=""):
+    """Read a Secret. Also accepts different capital letters and [tables]."""
     try:
-        return str(st.secrets[name])
+        return _clean_secret(st.secrets[name])
     except Exception:
-        return default
+        pass
+    try:
+        want = name.lower()
+        for k in st.secrets.keys():
+            if str(k).strip().lower() == want:
+                return _clean_secret(st.secrets[k])
+            v = st.secrets[k]
+            if hasattr(v, "keys"):
+                for k2 in v.keys():
+                    if str(k2).strip().lower() == want:
+                        return _clean_secret(v[k2])
+    except Exception:
+        pass
+    return default
+
+
+def secret_names():
+    try:
+        return sorted(str(k) for k in st.secrets.keys())
+    except Exception:
+        return []
 
 
 SDB_KEY = _secret("SPORTSDB_KEY", "3") or "3"
@@ -252,10 +277,11 @@ def save_banner():
     gs = _store()
     if not GH_ON:
         return False, ("⚠️ Predictions are saved only on this server and are lost "
-                       "when the app restarts. Add GITHUB_TOKEN in Secrets to keep them.")
+                       "when the app restarts. Open History → ☁️ Backup (GitHub) "
+                       "for the 3-step fix.")
     if gs["blocked"]:
         return False, ("⚠️ GitHub could not be read at start-up, so saving to GitHub "
-                       "is paused. Open ☁️ Backup below and tap Test connection.")
+                       "is paused. Open History → ☁️ Backup and tap Test connection.")
     if gs["err"]:
         return False, f"⚠️ Could not back up to GitHub. {gs['err']}"
     if gs["last"]:
@@ -1231,6 +1257,11 @@ with st.sidebar:
     st.caption(f"Chances adjusted using {N_CAL} past results"
                if N_CAL >= 40 else
                f"Chances use the default adjustment ({N_CAL} of 40 results needed to learn it)")
+    if st.button("Reload match data", use_container_width=True):
+        st.cache_data.clear()
+        tsdb_fixtures.cache_clear()
+        af_fixtures.cache_clear()
+        st.rerun()
 
 CFG2 = st.column_config.ProgressColumn("GG2+ %", min_value=0, max_value=100,
                                        format="%.1f%%")
@@ -1308,24 +1339,70 @@ def rate_day(day_fx):
     return rows
 
 
-def build_marathon(start, days, market):
-    """Take every upcoming match in the week and keep the 20 with the best chance."""
-    end = start + (days - 1) * ONE_DAY
-    fx = all_matches(start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"))
+def build_marathon(start, days, market, bar=None):
+    """Take every upcoming match in the week and keep the 20 with the best chance.
+    Days are looked up one at a time (like Daily picks) and reuse locked daily lists.
+    Returns (top20, matches_found, matches_with_data, note, day_log)."""
     key = "gg1" if market == "GG" else "gg2"
-    rows = []
+    snap = load_snap()
+    snap_changed = False
+    rows, log = [], []
     for i in range(days):
         d = start + i * ONE_DAY
+        iso = d.strftime("%Y-%m-%d")
+        if bar is not None:
+            bar.progress(i / days, text=f"Day {i + 1} of {days}: {d.strftime('%a %d %b')}")
+        fx = all_matches(iso, iso)
         day_fx = [r for r in fx if r["Date"] == d and r["state"] == "pre"]
-        if not day_fx:
-            continue
-        for row in rate_day(day_fx):
-            row["iso"] = d.strftime("%Y-%m-%d")
-            row["Date"] = d.strftime("%d %b")
-            rows.append(row)
-    pool = [r for r in rows if r["Data"] in (["League files"] if reliable else REAL)]
-    pool.sort(key=lambda r: cal_pct(r[key], key), reverse=True)
-    return pool[:20], len(rows), len(pool)
+        pre_names = {f"{r['HomeTeam']} v {r['AwayTeam']}" for r in day_fx}
+        saved = snap.get(iso)
+        if saved and saved.get("rows"):
+            day_rows = [dict(r) for r in saved["rows"]
+                        if r.get("pre") and (not pre_names or r["Match"] in pre_names)]
+            origin = "locked daily list"
+        elif day_fx:
+            day_rows = rate_day(day_fx)
+            origin = "rated now"
+            if day_rows:
+                snap[iso] = {"rough": False, "rows": day_rows}
+                snap_changed = True
+        else:
+            day_rows, origin = [], "no matches found"
+        for r in day_rows:
+            r2 = dict(r)
+            r2["iso"] = iso
+            r2["Date"] = d.strftime("%d %b")
+            rows.append(r2)
+        log.append({
+            "Day": d.strftime("%a %d %b"),
+            "Not started": len(day_fx),
+            "Rated": len(day_rows),
+            "League files": sum(1 for r in day_rows if r["Data"] == "League files"),
+            "Live results": sum(1 for r in day_rows if r["Data"] == "Live results"),
+            "Weak data": sum(1 for r in day_rows if r["Data"] not in REAL),
+            "From": origin})
+    if bar is not None:
+        bar.progress(1.0, text="Choosing the best 20...")
+    if snap_changed:
+        save_snap(snap)
+
+    def by_chance(r):
+        return cal_pct(r[key], key)
+
+    lf = sorted([r for r in rows if r["Data"] == "League files"], key=by_chance, reverse=True)
+    lv = sorted([r for r in rows if r["Data"] == "Live results"], key=by_chance, reverse=True)
+    note = ""
+    if reliable:
+        pool = list(lf)
+        if len(pool) < 20 and lv:
+            add = lv[:20 - len(pool)]
+            pool += add
+            note = (f"Only {len(lf)} matches this week had full league data, so "
+                    f"{len(add)} 'Live results' matches were added to reach 20.")
+    else:
+        pool = lf + lv
+    pool = sorted(pool, key=by_chance, reverse=True)[:20]
+    return pool, len(rows), len(lf) + len(lv), note, log
 
 
 TODAY = pd.Timestamp.today().normalize()
@@ -1634,16 +1711,21 @@ with tab_mar:
     m_key = f"{m_start.strftime('%Y-%m-%d')}|{mk}"
     mar = load_marathon()
     entry = mar.get(m_key)
+    fail_log = None
 
     if st.button("Rebuild this week's list (replaces the saved one)" if entry
                  else "Build this week's list", use_container_width=True):
-        with st.spinner("Scanning every match this week (this can take a few minutes)..."):
-            top20, n_all, n_pool = build_marathon(m_start, 7, mk)
-        entry = {"created": time.strftime("%d %b %H:%M", time.gmtime()),
-                 "market": mk, "reliable": reliable, "n_all": n_all,
-                 "n_pool": n_pool, "rows": top20}
-        mar[m_key] = entry
-        save_marathon(mar)
+        bar = st.progress(0.0, text="Starting...")
+        top20, n_all, n_pool, note, log = build_marathon(m_start, 7, mk, bar)
+        bar.empty()
+        if top20:
+            entry = {"created": time.strftime("%d %b %H:%M", time.gmtime()),
+                     "market": mk, "reliable": reliable, "n_all": n_all,
+                     "n_pool": n_pool, "note": note, "log": log, "rows": top20}
+            mar[m_key] = entry
+            save_marathon(mar)
+        else:
+            fail_log = log
 
     keys_sorted = sorted(mar.keys(), reverse=True)
     with st.expander("Earlier marathon lists"):
@@ -1656,13 +1738,22 @@ with tab_mar:
         else:
             st.write("None saved yet.")
 
-    if not entry:
-        st.info("No list for this week yet. Tap **Build this week's list**.")
+    if fail_log is not None:
+        st.error("Could not build a list: no match with enough data was found. "
+                 "Here is what the app found each day:")
+        st.dataframe(pd.DataFrame(fail_log), hide_index=True, use_container_width=True)
+        st.caption("If every day shows 0 not started, the match sources did not "
+                   "answer. Tap 'Reload match data' in the sidebar (the >> arrow, "
+                   "top left) and try again. If days show matches but 0 rated, "
+                   "untick 'Reliable leagues only' in the sidebar.")
+    elif not entry:
+        st.info("No list for this week yet. Tap **Build this week's list**. "
+                "It can take a few minutes the first time.")
     else:
         mkey = "gg1" if entry["market"] == "GG" else "gg2"
         mdf = pd.DataFrame(entry["rows"])
         if mdf.empty:
-            st.warning("No matches with enough data were found for this week.")
+            st.warning("This saved list is empty. Tap the build button to make a new one.")
         else:
             mdf["Chance %"] = [round(cal_pct(x, mkey), 1) for x in mdf[mkey]]
             lo = pd.Timestamp(mdf["iso"].min())
@@ -1689,11 +1780,17 @@ with tab_mar:
             c2.metric("Chance all land", f"{prob_all * 100:.4f}%",
                       f"about 1 in {int(round(1 / prob_all)):,}" if prob_all > 0 else None,
                       delta_color="off")
+            if entry.get("note"):
+                st.info(entry["note"])
             st.caption(f"Built {entry['created']} UTC from {entry['n_all']} matches "
                        f"({entry['n_pool']} with enough data). "
                        "The 'chance all land' is the model's own number. "
                        "Expect a few of the 20 to miss, so an accumulator on all "
                        "20 almost never wins.")
+            if entry.get("log"):
+                with st.expander("How this list was built (day by day)"):
+                    st.dataframe(pd.DataFrame(entry["log"]), hide_index=True,
+                                 use_container_width=True)
         ok, msg = save_banner()
         (st.caption if ok else st.warning)(msg)
 
@@ -1895,10 +1992,14 @@ with tab_hist:
         st.info("Nothing saved yet. Slip analyses and strong daily picks are "
                 "saved here automatically.")
 
-    with st.expander("☁️ Backup (GitHub)"):
+    with st.expander("☁️ Backup (GitHub)", expanded=not GH_ON):
         gs = _store()
+        names_seen = secret_names()
         if GH_ON:
             st.write(f"Saving to the '{GH_BRANCH}' branch of {GH_REPO}.")
+            if not GH_TOKEN.startswith(("github_pat_", "ghp_", "gho_", "ghs_")):
+                st.warning("The token does not look like a GitHub token (it should "
+                           "start with github_pat_). Check it in Secrets.")
             if gs["last"]:
                 st.write(f"Last saved: {gs['last']}")
             if gs["err"]:
@@ -1917,8 +2018,23 @@ with tab_hist:
                     save_marathon(load_marathon())
                 st.info(save_banner()[1])
         else:
-            st.write("No GitHub backup yet. Add GITHUB_TOKEN to the app's Secrets. "
-                     "Until then, saved picks are lost when the app restarts.")
+            st.write("**GitHub backup is OFF: the app cannot see GITHUB_TOKEN.**")
+            if names_seen:
+                st.write("Secrets the app can see (names only): " + ", ".join(names_seen))
+                st.write("If GITHUB_TOKEN is not in that list, the name is spelled "
+                         "differently. It must be exactly GITHUB_TOKEN.")
+            else:
+                st.write("The app can see no Secrets at all. Either nothing is saved "
+                         "in Secrets yet, or the text has a typo. Each line must look "
+                         "exactly like NAME = \"value\" with straight quotes.")
+            st.write("**Fix:** open your app, tap Manage app → ⋮ → Settings → "
+                     "Secrets, paste these two lines with your own token, and tap Save:")
+            st.code('GITHUB_TOKEN = "github_pat_paste-your-token-here"\n'
+                    'GITHUB_REPO = "TWENTY2-22/gg2plus-predictor"', language="toml")
+            st.caption("No token yet? Create one at "
+                       "github.com/settings/personal-access-tokens/new. Choose "
+                       "'Only select repositories' → gg2plus-predictor, and set "
+                       "Contents to Read and write. Never put the token in app.py.")
 
     with st.expander("Restore saved history"):
         up_h = st.file_uploader("Upload a downloaded history file (.csv)",
