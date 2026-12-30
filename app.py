@@ -91,7 +91,8 @@ GH_TOKEN = _secret("GITHUB_TOKEN", "")
 GH_REPO = _secret("GITHUB_REPO", "TWENTY2-22/gg2plus-predictor") or "TWENTY2-22/gg2plus-predictor"
 GH_BRANCH = _secret("GITHUB_BRANCH", "data") or "data"
 GH_ON = bool(GH_TOKEN)
-SDB_KEY = _secret("SPORTSDB_KEY", "3") or "3"
+# TheSportsDB public test key is now "123" (old free key "3" is permanently disabled)
+SDB_KEY = _secret("SPORTSDB_KEY", "123") or "123"
 ODDS_KEY = _secret("ODDS_API_KEY", "")
 
 
@@ -278,57 +279,95 @@ def all_slugs(bucket):
 
 
 def fetch_window(slug, d0, d1, states=("post",)):
-    """Matches of one ESPN league between two dates. Returns (league name, rows)."""
+    """Matches of one ESPN league between two dates. Returns (league name, rows).
+
+    ESPN rejects multi-day ranges (HTTP 400). Request each month as YYYYMM.
+    """
     url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard"
-    rng = f"{d0.strftime('%Y%m%d')}-{d1.strftime('%Y%m%d')}"
-    try:
-        data = requests.get(url, params={"dates": rng, "limit": 500},
-                            timeout=12, headers=HEADERS).json()
-    except Exception:
-        return None, []
+    d0 = pd.Timestamp(d0).normalize()
+    d1 = pd.Timestamp(d1).normalize()
+    months = []
+    d = d0.replace(day=1)
+    while d <= d1:
+        months.append(d.strftime("%Y%m"))
+        d = (d + pd.DateOffset(months=1)).replace(day=1)
+
     name = None
-    try:
-        name = str(data["leagues"][0]["name"])
-    except Exception:
-        pass
     rows = []
-    for e in data.get("events") or []:
+    seen = set()
+    last_err = None
+    for ym in months:
         try:
-            state = e["status"]["type"]["state"]
-            if state not in states:
+            r = requests.get(url, params={"dates": ym, "limit": 500},
+                             timeout=15, headers=HEADERS)
+            if r.status_code != 200:
+                last_err = f"HTTP {r.status_code}"
                 continue
-            comp = e["competitions"][0]["competitors"]
-            home = next(c for c in comp if c["homeAway"] == "home")
-            away = next(c for c in comp if c["homeAway"] == "away")
-            date = pd.to_datetime(e["date"], utc=True).tz_convert(None).strftime("%Y-%m-%d")
-            rows.append((date, home["team"]["displayName"], away["team"]["displayName"],
-                         _score(home.get("score")), _score(away.get("score"))))
-        except Exception:
+            data = r.json()
+        except Exception as e:
+            last_err = type(e).__name__
             continue
+        if name is None:
+            try:
+                name = str(data["leagues"][0]["name"])
+            except Exception:
+                pass
+        for e in data.get("events") or []:
+            try:
+                state = e["status"]["type"]["state"]
+                if state not in states:
+                    continue
+                comp = e["competitions"][0]["competitors"]
+                home = next(c for c in comp if c["homeAway"] == "home")
+                away = next(c for c in comp if c["homeAway"] == "away")
+                date = (pd.to_datetime(e["date"], utc=True)
+                        .tz_convert(None).strftime("%Y-%m-%d"))
+                if date < d0.strftime("%Y-%m-%d") or date > d1.strftime("%Y-%m-%d"):
+                    continue
+                key = (date, home["team"]["displayName"], away["team"]["displayName"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                hs = _score(home.get("score"))
+                as_ = _score(away.get("score"))
+                rows.append((date, home["team"]["displayName"],
+                             away["team"]["displayName"], hs, as_))
+            except Exception:
+                continue
+    if not rows and last_err:
+        st.session_state.setdefault("fetch_errs", {})[slug] = last_err
     return name, rows
 
 
 def update_db(db, days, bar=None):
     today = pd.Timestamp.today().normalize()
-    chunks, d = [], today - days * ONE_DAY
+    d0 = today - days * ONE_DAY
+    months = []
+    d = d0.replace(day=1)
     while d <= today:
-        e = min(d + 29 * ONE_DAY, today)
-        chunks.append((d, e))
-        d = e + ONE_DAY
+        months.append(d.strftime("%Y%m"))
+        d = (d + pd.DateOffset(months=1)).replace(day=1)
+
     slugs = all_slugs(BUCKET)
-    jobs = [(s, c0, c1) for s in slugs for (c0, c1) in chunks]
+    jobs = [(s, m) for s in slugs for m in months]
     leagues = db.setdefault("leagues", {})
+    st.session_state["fetch_errs"] = {}
 
     def run(job):
-        s, c0, c1 = job
+        s, ym = job
+        y, m = int(ym[:4]), int(ym[4:])
+        c0 = pd.Timestamp(year=y, month=m, day=1)
+        c1 = c0 + pd.DateOffset(months=1) - ONE_DAY
+        c0 = max(c0, d0)
+        c1 = min(c1, today)
         return s, fetch_window(s, c0, c1, ("post",))
 
     done = 0
-    with ThreadPoolExecutor(16) as ex:
+    with ThreadPoolExecutor(12) as ex:
         for s, (name, rows) in ex.map(run, jobs):
             done += 1
-            if bar is not None and done % 25 == 0:
-                bar.progress(min(done / len(jobs), 1.0),
+            if bar is not None and done % 20 == 0:
+                bar.progress(min(done / max(len(jobs), 1), 1.0),
                              text=f"Reading leagues... {done} of {len(jobs)}")
             if not rows:
                 continue
@@ -341,6 +380,7 @@ def update_db(db, days, bar=None):
                     continue
                 seen.add((dt, h, a))
                 L["m"].append([dt, h, a, int(hs), int(as_)])
+
     cutoff = (today - KEEP_DAYS * ONE_DAY).strftime("%Y-%m-%d")
     for s in list(leagues):
         leagues[s]["m"] = [m for m in leagues[s]["m"] if m[0] >= cutoff]
@@ -379,9 +419,12 @@ def tsdb_parse(e):
 
 def tsdb_fetch_day(iso):
     try:
-        data = requests.get(
+        r = requests.get(
             f"https://www.thesportsdb.com/api/v1/json/{SDB_KEY}/eventsday.php",
-            params={"d": iso, "s": "Soccer"}, timeout=20, headers=HEADERS).json() or {}
+            params={"d": iso, "s": "Soccer"}, timeout=25, headers=HEADERS)
+        if r.status_code != 200 or not r.text or not r.text.strip():
+            return []
+        data = r.json() or {}
     except Exception:
         return []
     return data.get("events") or []
@@ -407,7 +450,7 @@ def update_tsdb(db, days, bar=None, only_existing=False):
             if p and p[7] == "post":
                 f = found.setdefault(p[0], {"name": p[1], "m": []})
                 f["m"].append([p[2], p[3], p[4], p[5], p[6]])
-        time.sleep(2.2)          # the free key allows about 30 requests a minute
+        time.sleep(2.2)          # free/test key is rate-limited
     espn_teams = set()
     for s, L in leagues.items():
         if s.startswith("tsdb."):
@@ -502,7 +545,7 @@ def load_pre(slugs, d0, d1):
         return slug, name, rows
 
     out = []
-    with ThreadPoolExecutor(16) as ex:
+    with ThreadPoolExecutor(12) as ex:
         for slug, name, rows in ex.map(run, slugs):
             for r in rows:
                 out.append((slug, name or slug, r[0], r[1], r[2]))
@@ -675,6 +718,32 @@ m1, m2, m3 = st.columns(3)
 m1.metric("Leagues saved", n_use, f"goal {GOAL_LEAGUES}", delta_color="off")
 m2.metric("African leagues", len(africa_use))
 m3.metric("Matches saved", f"{total_matches:,}")
+
+# ---- Fetch debug (helps if counts stay at 0) ----
+with st.expander("Fetch debug (if leagues stay at 0)"):
+    errs = st.session_state.get("fetch_errs") or {}
+    st.write(f"GitHub backup: {'on' if GH_ON else 'off'} · "
+             f"DB path: `{DB_PATH}` · leagues in memory: {len(leagues)}")
+    if errs:
+        st.warning(f"{len(errs)} slugs had fetch errors (sample):")
+        st.json(dict(list(errs.items())[:15]))
+    else:
+        st.caption("No fetch errors recorded this session. "
+                   "If counts are still 0, click Build again and leave the tab open.")
+    if st.button("Probe eng.1 (last 30 days)"):
+        n, rows = fetch_window(
+            "eng.1",
+            pd.Timestamp.today() - 30 * ONE_DAY,
+            pd.Timestamp.today(),
+            ("post",),
+        )
+        st.write(f"League name: {n} · finished matches: {len(rows)}")
+        if rows:
+            st.dataframe(
+                pd.DataFrame(rows[:10], columns=["date", "home", "away", "hg", "ag"]),
+                hide_index=True,
+            )
+
 if not leagues:
     st.info("Nothing saved yet. Tap **Build league history** and keep this page open "
             "until it finishes.")
