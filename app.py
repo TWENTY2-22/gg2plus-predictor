@@ -1,72 +1,241 @@
-index, div_index = {}, {}
-for _div, _s in strengths.items():
-    div_index[_div] = {}
-    for _t in _s[0]:
-        div_index[_div][clean(_t)] = (_div, _t)
-        team_index.setdefault(clean(_t), (_div, _t))
+import base64
+import difflib
+import json
+import os
+import re
+import tempfile
+import time
+import unicodedata
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+
+import numpy as np
+import pandas as pd
+import requests
+import streamlit as st
+
+st.set_page_config(page_title="Leagues", page_icon="🌍", layout="centered")
+
+HEADERS = {"User-Agent": "Mozilla/5.0"}
+ONE_DAY = pd.Timedelta(days=1)
+DB_PATH = os.path.join(tempfile.gettempdir(), "gg_league_db.json")
+PK_PATH = os.path.join(tempfile.gettempdir(), "gg_league_picks.json")
+KEEP_DAYS = 200
+BUILD_DAYS = 150
+TSDB_DAYS = 60
+MIN_LEAGUE_MATCHES = 40
+MIN_TEAM_GAMES = 5
+GOAL_LEAGUES = 50
+BUCKET = int(time.time() // 21600)
+ODDS_BASE = "https://api.the-odds-api.com/v4"
+
+AFRICA_CODES = [
+    "rsa.1", "rsa.2", "rsa.nedbank", "rsa.telkom", "nga.1", "gha.1", "ken.1",
+    "uga.1", "zam.1", "zim.1", "egy.1", "mar.1", "tun.1", "alg.1", "tan.1",
+    "cmr.1", "sen.1", "civ.1", "eth.1", "rwa.1", "mli.1", "ang.1", "bot.1",
+    "nam.1", "mwi.1", "caf.champions", "caf.confed", "caf.championship",
+    "caf.cosafa", "caf.nations",
+]
+OTHER_CODES = [
+    "eng.1", "eng.2", "eng.3", "eng.4", "eng.5", "sco.1", "sco.2", "ger.1",
+    "ger.2", "ita.1", "ita.2", "esp.1", "esp.2", "fra.1", "fra.2", "ned.1",
+    "bel.1", "por.1", "tur.1", "gre.1", "bra.1", "usa.1", "swe.1", "nor.1",
+    "den.1", "sui.1", "aut.1", "pol.1", "rou.1", "rus.1", "fin.1", "irl.1",
+    "arg.1", "mex.1", "jpn.1", "chn.1", "kor.1", "aus.1", "ind.1", "idn.1",
+    "tha.1", "mys.1", "sgp.1", "qat.1", "ksa.1", "uae.1", "col.1", "chi.1",
+    "uru.1", "per.1", "ecu.1", "par.1", "bol.1", "ven.1", "cro.1", "cze.1",
+    "hun.1", "ukr.1", "ser.1", "bul.1", "svk.1", "slo.1", "nir.1", "wal.1",
+    "isl.1", "cyp.1", "isr.1", "ned.2", "ger.3", "por.2", "tur.2", "bel.2",
+    "sco.3", "esp.3", "ita.3", "fra.3", "usa.nwsl", "eng.w.1", "esp.w.1",
+    "ger.w.1", "fra.w.1", "ita.w.1", "uefa.champions", "uefa.europa",
+    "uefa.europa.conf", "eng.fa", "eng.league_cup", "esp.copa_del_rey",
+    "ger.dfb_pokal", "ita.coppa_italia", "fra.coupe_de_france",
+]
+AFRICA_PREFIX = {"rsa", "nga", "gha", "ken", "uga", "zam", "zim", "egy", "mar", "tun",
+                 "alg", "tan", "cmr", "sen", "civ", "eth", "rwa", "mli", "ang", "bot",
+                 "nam", "mwi", "caf"}
+AFRICA_WORDS = ("caf ", "african", "south afric", "nigeri", "ghana", "keny", "ugand",
+                "zambi", "zimbab", "egypt", "morocc", "alger", "tunis", "camero",
+                "senegal", "ivor", "ethiop", "tanzan", "rwand", "angol", "botswan",
+                "malawi", "namib")
 
 
-@lru_cache(maxsize=None)
-def find_team(name, div=None, cutoff=0.75):
-    c = clean(name)
-    if not c:
+def is_africa(slug, name=""):
+    if slug.split(".")[0] in AFRICA_PREFIX:
+        return True
+    n = str(name).lower()
+    return any(w in n for w in AFRICA_WORDS)
+
+
+# ---------------- Secrets and GitHub storage ----------------
+def _clean_secret(v):
+    return str(v).strip().strip('"').strip("'").strip()
+
+
+def _secret(name, default=""):
+    try:
+        return _clean_secret(st.secrets[name])
+    except Exception:
+        pass
+    try:
+        want = name.lower()
+        for k in st.secrets.keys():
+            if str(k).strip().lower() == want:
+                return _clean_secret(st.secrets[k])
+    except Exception:
+        pass
+    return default
+
+
+GH_TOKEN = _secret("GITHUB_TOKEN", "")
+GH_REPO = _secret("GITHUB_REPO", "TWENTY2-22/gg2plus-predictor") or "TWENTY2-22/gg2plus-predictor"
+GH_BRANCH = _secret("GITHUB_BRANCH", "data") or "data"
+GH_ON = bool(GH_TOKEN)
+SDB_KEY = _secret("SPORTSDB_KEY", "3") or "3"
+ODDS_KEY = _secret("ODDS_API_KEY", "")
+
+
+def _gh(method, path="", accept="application/vnd.github+json", **kw):
+    url = f"https://api.github.com/repos/{GH_REPO}" + (f"/{path}" if path else "")
+    headers = {"Authorization": f"Bearer {GH_TOKEN}", "Accept": accept,
+               "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "gg-predictor"}
+    return requests.request(method, url, headers=headers, timeout=60, **kw)
+
+
+def gh_read(name):
+    """Returns (object, sha, ok)."""
+    try:
+        r = _gh("GET", f"contents/data/{name}", params={"ref": GH_BRANCH})
+        if r.status_code == 404:
+            return None, None, True
+        if r.status_code != 200:
+            return None, None, False
+        d = r.json()
+        sha = d.get("sha")
+        if d.get("content"):
+            raw = base64.b64decode(d["content"])
+        else:
+            r2 = _gh("GET", f"contents/data/{name}", params={"ref": GH_BRANCH},
+                     accept="application/vnd.github.raw+json")
+            if r2.status_code != 200:
+                return None, sha, False
+            raw = r2.content
+        return json.loads(raw), sha, True
+    except Exception:
+        return None, None, False
+
+
+def gh_branch_ready():
+    try:
+        r = _gh("GET", f"branches/{GH_BRANCH}")
+        if r.status_code == 200:
+            return True
+        if r.status_code == 404:
+            repo = _gh("GET").json()
+            base = repo.get("default_branch", "main")
+            ref = _gh("GET", f"git/ref/heads/{base}").json()
+            c = _gh("POST", "git/refs", json={"ref": f"refs/heads/{GH_BRANCH}",
+                                              "sha": ref["object"]["sha"]})
+            return c.status_code in (200, 201)
+    except Exception:
+        pass
+    return False
+
+
+def gh_write(name, obj):
+    """Returns (ok, message)."""
+    if not GH_ON:
+        return False, "No GITHUB_TOKEN in Secrets, so this is saved only until the app restarts."
+    if not gh_branch_ready():
+        return False, "Could not open the GitHub data branch."
+    text = base64.b64encode(json.dumps(obj, separators=(",", ":")).encode()).decode()
+    for _ in range(2):
+        _, sha, ok = gh_read(name)
+        if not ok:
+            return False, "Could not read GitHub, so nothing was overwritten."
+        body = {"message": f"update {name}", "content": text, "branch": GH_BRANCH}
+        if sha:
+            body["sha"] = sha
+        try:
+            r = _gh("PUT", f"contents/data/{name}", json=body)
+        except Exception as e:
+            return False, f"Could not save to GitHub ({type(e).__name__})."
+        if r.status_code in (200, 201):
+            return True, "Saved to GitHub."
+        if r.status_code in (409, 422):
+            continue
+        return False, f"GitHub error {r.status_code}."
+    return False, "GitHub save conflict. Try again."
+
+
+def _local_read(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
         return None
-    pool = team_index if div is None else div_index.get(div, {})
-    if c in pool:
-        return pool[c]
-    best = difflib.get_close_matches(c, list(pool), n=1, cutoff=cutoff)
-    return pool[best[0]] if best else None
 
 
-def loose_find(name):
-    toks = [t for t in clean(name).split() if t not in NOISE]
-    c2 = " ".join(toks)
-    if len(c2) < 3:
-        return None
-    t = find_team(c2, None, 0.8)
-    if t:
-        return t
-    padded = f" {c2} "
-    best = None
-    for key, val in team_index.items():
-        if len(key) >= 4 and f" {key} " in padded:
-            if best is None or len(key) > len(best[0]):
-                best = (key, val)
-    return best[1] if best else None
+def _local_write(path, data):
+    try:
+        with open(path, "w") as f:
+            json.dump(data, f, separators=(",", ":"))
+    except Exception:
+        pass
 
 
-def file_lams(h, a):
-    hd, ht = h
-    ad, at = a
-    att_h = strengths[hd][0].get(ht, 1.0)
-    def_h = strengths[hd][1].get(ht, 1.0)
-    att_a = strengths[ad][0].get(at, 1.0)
-    def_a = strengths[ad][1].get(at, 1.0)
-    if hd == ad:
-        avg_h, avg_a = strengths[hd][2], strengths[hd][3]
-    else:
-        avg_h = (strengths[hd][2] + strengths[ad][2]) / 2
-        avg_a = (strengths[hd][3] + strengths[ad][3]) / 2
-    return (float(np.clip(att_h * def_a * avg_h, 0.35, 3.0)),
-            float(np.clip(att_a * def_h * avg_a, 0.25, 2.6)))
+def load_db():
+    got = _local_read(DB_PATH)
+    if got is None and GH_ON:
+        obj, _, ok = gh_read("league_db.json")
+        if ok and obj:
+            got = obj
+            _local_write(DB_PATH, obj)
+    return got or {"updated": "", "leagues": {}}
 
 
-def file_btts(h, a):
-    """Average both-teams-score habit of the two teams (0 to 1)."""
-    bh = strengths[h[0]][4].get(h[1], BASE_BTTS)
-    ba = strengths[a[0]][4].get(a[1], BASE_BTTS)
-    return (bh + ba) / 2
+def save_db(db):
+    _local_write(DB_PATH, db)
+    return gh_write("league_db.json", db)
 
 
-# ---------------- Name matching ----------------
-def _walk(o):
-    if isinstance(o, dict):
-        yield o
-        for v in o.values():
-            yield from _walk(v)
-    elif isinstance(o, list):
-        for v in o:
-            yield from _walk(v)
+def load_picks():
+    got = _local_read(PK_PATH)
+    if got is not None:
+        return got, True
+    if GH_ON:
+        obj, _, ok = gh_read("league_picks.json")
+        if ok:
+            _local_write(PK_PATH, obj or [])
+            return obj or [], True
+        return [], False
+    return [], True
+
+
+def save_picks(p):
+    _local_write(PK_PATH, p)
+    gh_write("league_picks.json", p)
+
+
+# ---------------- Name helpers ----------------
+@lru_cache(maxsize=200000)
+def norm(s):
+    s = unicodedata.normalize("NFKD", str(s)).encode("ascii", "ignore").decode().lower()
+    s = re.sub(r"[^a-z0-9 ]+", " ", s)
+    s = re.sub(r"\b(fc|afc|sc|cf|ac|fk|sk|club|women|wfc)\b", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+@lru_cache(maxsize=200000)
+def same(a, b):
+    x, y = norm(a), norm(b)
+    if not x or not y:
+        return False
+    if x == y:
+        return True
+    if min(len(x), len(y)) >= 4 and (x in y or y in x):
+        return True
+    return difflib.SequenceMatcher(None, x, y).ratio() >= 0.85
 
 
 def _score(x):
@@ -78,647 +247,670 @@ def _score(x):
         return None
 
 
-def search_query(name):
-    q = clean(name)
-    q = re.sub(r"\b(wfc|women|womens|ladies|lionesses|w)\b", " ", q)
-    q = re.sub(                       "'Team GG %' is how often both teams scored in their recent games.")
+# ---------------- Source 1: ESPN ----------------
+@lru_cache(maxsize=None)
+def all_slugs(bucket):
+    slugs = set(AFRICA_CODES) | set(OTHER_CODES)
+    try:
+        page = 1
+        while page <= 12:
+            data = requests.get(
+                "https://sports.core.api.espn.com/v2/sports/soccer/leagues",
+                params={"limit": 1000, "page": page}, timeout=20, headers=HEADERS).json()
+            for it in data.get("items") or []:
+                m = re.search(r"/leagues/([^/?]+)", str(it.get("$ref", "")))
+                if m:
+                    slugs.add(m.group(1))
+            if page >= int(data.get("pageCount") or 1):
+                break
+            page += 1
+    except Exception:
+        pass
+    try:
+        with open("extra_leagues.txt") as f:
+            for line in f:
+                s = line.strip()
+                if s and not s.startswith("#"):
+                    slugs.add(s)
+    except Exception:
+        pass
+    return sorted(s for s in slugs if not re.search(r"u\d{2}", s))
 
-            with st.expander("All your matches (every match, with how it was rated)"):
-                st.dataframe(df_slip[["Match", "GG2+ %", "GG %", "Team GG %", "Score",
-                                      "GG2+ result", "GG result", "Data"]],
-                             hide_index=True, use_container_width=True,
-                             column_config={"GG2+ %": CFG2, "GG %": CFG1})
-                st.caption("League files and Live results use real team data. "
-                           "Partial means only one team was found. Estimated means "
-                           "no team data at all, only the league average, so its "
-                           "percentage says nothing about that match.")
-            if weak:
-                with st.expander(f"Why {len(weak)} matches have weak data"):
-                    st.dataframe(pd.DataFrame(weak), hide_index=True,
-                                 use_container_width=True)
 
-            picked = {}
-            if not pool.empty:
-                for _, r in pool.sort_values("GG2+ %", ascending=False).head(7).iterrows():
-                    picked.setdefault(r["Match"], set()).add("GG2+")
-                for _, r in pool.sort_values("GG %", ascending=False).head(7).iterrows():
-                    picked.setdefault(r["Match"], set()).add("GG")
-            entries = []
-            for _, r in df_slip.iterrows():
-                entries.append({
-                    "key": f"Slip|{TODAY_ISO}|{r['Match']}", "saved": TODAY_ISO,
-                    "match_date": TODAY_ISO, "source": "Slip", "comp": "Slip",
-                    "home": r["Home"], "away": r["Away"],
-                    "gg2": float(r["raw2"]), "gg1": float(r["raw1"]), "ver": 2,
-                    "picked": ", ".join(sorted(picked[r["Match"]])) if r["Match"] in picked else "—",
-                    "data": r["Data"],
-                    "hid": r["hid"], "score": r["Score"] or None})
-            add_history(entries)
-            ok, msg = save_banner()
-            (st.caption if ok else st.warning)(msg + " Find this slip under History → Slips.")
-
-# ======== Daily picks ========
-with tab_daily:
-    period = st.selectbox("Period", ["Today", "Tomorrow", "Next 3 days", "Next 7 days",
-                                     "Yesterday", "Last 3 days"])
-    start, end = {
-        "Today": (TODAY, TODAY), "Tomorrow": (TODAY + ONE_DAY, TODAY + ONE_DAY),
-        "Next 3 days": (TODAY, TODAY + 3 * ONE_DAY),
-        "Next 7 days": (TODAY, TODAY + 7 * ONE_DAY),
-        "Yesterday": (TODAY - ONE_DAY, TODAY - ONE_DAY),
-        "Last 3 days": (TODAY - 3 * ONE_DAY, TODAY - ONE_DAY),
-    }[period]
-
-    refresh = st.button("🔄 Refresh picks (re-rates today and later days)")
-
-    with st.spinner("Loading matches from every league (the first time can take a minute)..."):
-        fx = all_matches(start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"))
-    by_date = {}
-    for r in fx:
-        by_date.setdefault(r["Date"].strftime("%Y-%m-%d"), []).append(r)
-
-    snap = load_snap()
-    snap_changed = False
-    drows = []
-    preview_days = 0
-    with st.spinner("Preparing picks..."):
-        for d in pd.date_range(start, end):
-            iso = d.strftime("%Y-%m-%d")
-            day_fx = by_date.get(iso, [])
-            entry = snap.get(iso)
-            future = d > TODAY
-            if future and entry is not None and not entry.get("preview"):
-                entry = None      # an old list locked too early: show a fresh preview
-            stale = bool(d == TODAY and entry is not None
-                         and entry.get("made", "") != iso)
-            want = entry is None or stale or (refresh and d >= TODAY)
-            if want and day_fx:
-                rows_ = rate_day(day_fx)
-                if rows_:
-                    entry = {"rough": bool(d < TODAY), "rows": rows_,
-                             "made": "" if future else TODAY_ISO, "preview": future}
-                    if not future:
-                        snap[iso] = entry
-                        snap_changed = True
-            if not entry:
+def fetch_window(slug, d0, d1, states=("post",)):
+    """Matches of one ESPN league between two dates. Returns (league name, rows)."""
+    url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard"
+    rng = f"{d0.strftime('%Y%m%d')}-{d1.strftime('%Y%m%d')}"
+    try:
+        data = requests.get(url, params={"dates": rng, "limit": 500},
+                            timeout=12, headers=HEADERS).json()
+    except Exception:
+        return None, []
+    name = None
+    try:
+        name = str(data["leagues"][0]["name"])
+    except Exception:
+        pass
+    rows = []
+    for e in data.get("events") or []:
+        try:
+            state = e["status"]["type"]["state"]
+            if state not in states:
                 continue
-            if entry.get("preview"):
-                preview_days += 1
-            live = {f"{r['HomeTeam']} v {r['AwayTeam']}": r for r in day_fx}
-            posts = [r for r in day_fx if r["state"] == "post" and r["score"]]
-            for row in entry["rows"]:
-                lv = live.get(row["Match"])
-                sc = lv["score"] if lv and lv["score"] else ""
-                if not sc:
-                    sc = score_for(row["Home"], row["Away"], posts) or ""
-                drows.append({**row, "iso": iso, "Date": d.strftime("%d %b"),
-                              "Score": sc, "rough": entry.get("rough", False)})
-    if snap_changed:
-        save_snap(snap)
+            comp = e["competitions"][0]["competitors"]
+            home = next(c for c in comp if c["homeAway"] == "home")
+            away = next(c for c in comp if c["homeAway"] == "away")
+            date = pd.to_datetime(e["date"], utc=True).tz_convert(None).strftime("%Y-%m-%d")
+            rows.append((date, home["team"]["displayName"], away["team"]["displayName"],
+                         _score(home.get("score")), _score(away.get("score"))))
+        except Exception:
+            continue
+    return name, rows
 
-    counts = {}
-    for r in fx:
-        counts.setdefault((r["Comp"], r["src"]), [0, 0, 0])[0] += 1
-    for r in drows:
-        k_ = (r["Competition"], r.get("src", "espn"))
-        counts.setdefault(k_, [0, 0, 0])
-        if r["Data"] in REAL:
-            counts[k_][1] += 1
+
+def update_db(db, days, bar=None):
+    today = pd.Timestamp.today().normalize()
+    chunks, d = [], today - days * ONE_DAY
+    while d <= today:
+        e = min(d + 29 * ONE_DAY, today)
+        chunks.append((d, e))
+        d = e + ONE_DAY
+    slugs = all_slugs(BUCKET)
+    jobs = [(s, c0, c1) for s in slugs for (c0, c1) in chunks]
+    leagues = db.setdefault("leagues", {})
+
+    def run(job):
+        s, c0, c1 = job
+        return s, fetch_window(s, c0, c1, ("post",))
+
+    done = 0
+    with ThreadPoolExecutor(16) as ex:
+        for s, (name, rows) in ex.map(run, jobs):
+            done += 1
+            if bar is not None and done % 25 == 0:
+                bar.progress(min(done / len(jobs), 1.0),
+                             text=f"Reading leagues... {done} of {len(jobs)}")
+            if not rows:
+                continue
+            L = leagues.setdefault(s, {"name": name or s, "m": []})
+            if name:
+                L["name"] = name
+            seen = {(m[0], m[1], m[2]) for m in L["m"]}
+            for dt, h, a, hs, as_ in rows:
+                if hs is None or as_ is None or (dt, h, a) in seen:
+                    continue
+                seen.add((dt, h, a))
+                L["m"].append([dt, h, a, int(hs), int(as_)])
+    cutoff = (today - KEEP_DAYS * ONE_DAY).strftime("%Y-%m-%d")
+    for s in list(leagues):
+        leagues[s]["m"] = [m for m in leagues[s]["m"] if m[0] >= cutoff]
+        if not leagues[s]["m"]:
+            del leagues[s]
+    db["updated"] = time.strftime("%Y-%m-%d %H:%M", time.gmtime())
+    return db
+
+
+# ---------------- Source 2: TheSportsDB (broader leagues) ----------------
+FIN = {"match finished", "ft", "aet", "pen", "finished", "after extra time",
+       "after penalties"}
+
+
+def tsdb_parse(e):
+    """(slug, league, date, home, away, home goals, away goals, state) or None."""
+    try:
+        lid = str(e.get("idLeague") or "")
+        if not lid:
+            return None
+        status = str(e.get("strStatus") or "").strip().lower()
+        hs, as_ = e.get("intHomeScore"), e.get("intAwayScore")
+        has = hs not in (None, "") and as_ not in (None, "")
+        if has and (status in FIN or "finish" in status):
+            state, hs, as_ = "post", int(float(hs)), int(float(as_))
+        elif not has and (status in ("", "not started", "ns", "tbd")
+                          or "not started" in status):
+            state, hs, as_ = "pre", None, None
         else:
-            counts[k_][2] += 1
+            return None
+        return (f"tsdb.{lid}", str(e.get("strLeague") or lid), str(e["dateEvent"]),
+                str(e["strHomeTeam"]), str(e["strAwayTeam"]), hs, as_, state)
+    except Exception:
+        return None
 
-    if not drows:
-        st.info("No rated matches for this period. Try a different period.")
-    else:
-        df_d = pd.DataFrame(drows)
-        if "bt" not in df_d.columns:
-            df_d["bt"] = np.nan
-        df_d["Team GG %"] = df_d["bt"]
-        df_d["GG2+ %"] = [round(cal_pct(x, "gg2"), 1) for x in df_d["gg2"]]
-        df_d["GG %"] = [round(cal_pct(x, "gg1"), 1) for x in df_d["gg1"]]
-        df_d["Exp. goals"] = [f"{a:.1f} - {b:.1f}" for a, b in zip(df_d["lh"], df_d["la"])]
-        df_d["GG2+ result"] = [result_icon(s, 2) for s in df_d["Score"]]
-        df_d["GG result"] = [result_icon(s, 1) for s in df_d["Score"]]
 
-        c1, c2, c3 = st.columns(3)
-        sort_by = c1.selectbox("Sort by", ["GG2+ %", "GG %", "Date"])
-        top_n = c2.selectbox("Show", ["10", "20", "50", "All"])
-        only_strong = c3.checkbox("Strong only", value=True)
+def tsdb_fetch_day(iso):
+    try:
+        data = requests.get(
+            f"https://www.thesportsdb.com/api/v1/json/{SDB_KEY}/eventsday.php",
+            params={"d": iso, "s": "Soccer"}, timeout=20, headers=HEADERS).json() or {}
+    except Exception:
+        return []
+    return data.get("events") or []
 
-        def gg_strong(frame):
-            ok_ = frame["GG %"] >= min1
-            if agree:
-                ok_ = ok_ & (frame["bt"].fillna(100) >= 55)
-            return ok_
 
-        view = df_d.copy()
-        hidden = 0
-        if reliable:
-            hidden = int((view["Data"] != "League files").sum())
-            view = view[view["Data"] == "League files"]
-        if only_strong:
-            view = view[view["Data"].isin(REAL)
-                        & ((view["GG2+ %"] >= min2) | gg_strong(view))]
-        view = view.sort_values("iso" if sort_by == "Date" else sort_by,
-                                ascending=(sort_by == "Date"))
-        if top_n != "All":
-            view = view.head(int(top_n))
+@st.cache_data(ttl=600, show_spinner=False)
+def tsdb_day(iso):
+    return tsdb_fetch_day(iso)
 
-        if view.empty:
-            st.info("No strong matches for this period. Untick 'Strong only' "
-                    "to see everything"
-                    + (", or untick 'Reliable leagues only' in the sidebar"
-                       if reliable else "")
-                    + ". Skipping is reasonable.")
-        else:
-            st.dataframe(view[["Match", "GG2+ %", "GG %", "Team GG %", "Score",
-                               "GG2+ result", "GG result", "Date", "Competition",
-                               "Data", "Exp. goals"]],
-                         hide_index=True, use_container_width=True,
-                         column_config={"GG2+ %": CFG2, "GG %": CFG1})
 
-        locked = sorted({r["locked"] for r in drows})
-        st.caption(f"{len(df_d)} matches analysed. 🔒 Rated at {', '.join(locked)} "
-                   "(UTC). A day's list locks on match day and then stays the same, "
-                   "and only the scores update.")
-        if preview_days:
-            st.info("Days after today are a preview only and are not saved. They "
-                    "lock on match day, so the picks use fresh team form.")
-        if reliable and hidden:
-            st.caption(f"{hidden} matches from smaller leagues or with weak data are "
-                       "hidden because 'Reliable leagues only' is on (sidebar).")
-        if df_d["rough"].any():
-            st.caption("Some days were first opened after their matches, so those "
-                       "chances are rough, not true pre-match numbers.")
-        ok, msg = save_banner()
-        (st.caption if ok else st.warning)(msg)
+def update_tsdb(db, days, bar=None, only_existing=False):
+    """Adds leagues that ESPN lacks. Returns (db, number of new leagues)."""
+    leagues = db.setdefault("leagues", {})
+    today = pd.Timestamp.today().normalize()
+    found = {}
+    n = days + 1
+    for i in range(n):
+        d = today - (days - i) * ONE_DAY
+        if bar is not None:
+            bar.progress((i + 1) / n, text=f"TheSportsDB: day {i + 1} of {n} (slow on purpose)...")
+        for e in tsdb_fetch_day(d.strftime("%Y-%m-%d")):
+            p = tsdb_parse(e)
+            if p and p[7] == "post":
+                f = found.setdefault(p[0], {"name": p[1], "m": []})
+                f["m"].append([p[2], p[3], p[4], p[5], p[6]])
+        time.sleep(2.2)          # the free key allows about 30 requests a minute
+    espn_teams = set()
+    for s, L in leagues.items():
+        if s.startswith("tsdb."):
+            continue
+        for m in L["m"]:
+            espn_teams.add(norm(m[1]))
+            espn_teams.add(norm(m[2]))
+    added = 0
+    for slug, f in found.items():
+        if only_existing and slug not in leagues:
+            continue
+        if slug not in leagues:
+            teams = {norm(m[1]) for m in f["m"]} | {norm(m[2]) for m in f["m"]}
+            if teams and len(teams & espn_teams) / len(teams) >= 0.5:
+                continue            # a league ESPN already covers
+            leagues[slug] = {"name": f["name"], "m": [], "src": "tsdb"}
+            added += 1
+        L = leagues[slug]
+        seen = {(m[0], m[1], m[2]) for m in L["m"]}
+        for m in f["m"]:
+            if (m[0], m[1], m[2]) in seen:
+                continue
+            seen.add((m[0], m[1], m[2]))
+            L["m"].append(m)
+    db["tsdb"] = True
+    db["updated"] = time.strftime("%Y-%m-%d %H:%M", time.gmtime())
+    return db, added
 
-        entries = []
-        save_pool = df_d[(df_d["pre"]) & (df_d["iso"] == TODAY_ISO)
-                         & df_d["Data"].isin(["League files"] if reliable else REAL)]
-        for _, r in save_pool.iterrows():
-            tags = []
-            if r["GG2+ %"] >= min2:
-                tags.append("GG2+")
-            ok_gg = r["GG %"] >= min1
-            if agree and pd.notna(r["bt"]) and r["bt"] < 55:
-                ok_gg = False
-            if ok_gg:
-                tags.append("GG")
-            if tags:
-                entries.append({
-                    "key": f"Daily|{r['iso']}|{r['Match']}", "saved": TODAY_ISO,
-                    "match_date": r["iso"], "source": "Daily",
-                    "comp": r["Competition"], "home": r["Home"],
-                    "away": r["Away"], "gg2": float(r["gg2"]),
-                    "gg1": float(r["gg1"]), "picked": ", ".join(tags),
-                    "ver": 2 if pd.notna(r["bt"]) else 1,
-                    "data": r["Data"],
-                    "hid": r["hid"], "score": r["Score"] or None})
-        add_history(entries)
 
-    with st.expander("Leagues checked"):
-        if counts:
-            names = {"espn": "ESPN", "tsdb": "TheSportsDB", "af": "API-Football"}
-            st.dataframe(pd.DataFrame(
-                [{"Competition": k[0], "Source": names.get(k[1], k[1]),
-                  "Found": v[0], "Real data": v[1], "Weak/estimated": v[2]}
-                 for k, v in sorted(counts.items())]),
-                hide_index=True, use_container_width=True)
-        else:
-            st.write("No matches returned for these dates (international break "
-                     "or off-season).")
+# ---------------- Ratings from the saved history ----------------
+def build_ratings(db):
+    out = {}
+    for slug, L in db.get("leagues", {}).items():
+        m = L["m"]
+        if len(m) < MIN_LEAGUE_MATCHES:
+            continue
+        df = pd.DataFrame(m, columns=["d", "h", "a", "hg", "ag"])
+        avg_h, avg_a = float(df.hg.mean()), float(df.ag.mean())
+        avg_all = (avg_h + avg_a) / 2
+        if avg_all <= 0:
+            continue
+        both = ((df.hg >= 1) & (df.ag >= 1)).astype(int)
+        lg_b = float(both.mean())
+        home = pd.DataFrame({"t": df.h, "gf": df.hg, "ga": df.ag, "b": both})
+        away = pd.DataFrame({"t": df.a, "gf": df.ag, "ga": df.hg, "b": both})
+        g = pd.concat([home, away]).groupby("t").agg(
+            n=("gf", "size"), gf=("gf", "sum"), ga=("ga", "sum"), b=("b", "sum"))
+        k, k2 = 5, 6
+        att = (g.gf + k * avg_all) / (g.n + k) / avg_all
+        dfn = (g.ga + k * avg_all) / (g.n + k) / avg_all
+        bt = (g.b + k2 * lg_b) / (g.n + k2)
+        teams = {t: (float(att[t]), float(dfn[t]), int(g.n[t]), float(bt[t]))
+                 for t in g.index}
+        out[slug] = {"name": L["name"], "avg_h": avg_h, "avg_a": avg_a,
+                     "teams": teams, "n": len(m),
+                     "keys": {norm(t): t for t in teams}}
+    return out
 
-# ======== Marathon ========
-with tab_mar:
-    st.markdown("Pick the **20 matches of the week with the highest chance**. "
-                "The list is built once, saved, and kept aside.")
-    wk = st.radio("Week", ["Next 7 days (from today)", "Next week (Mon–Sun)"],
-                  horizontal=True)
-    mk = st.radio("Market", ["GG", "GG2+"], horizontal=True, key="mar_mk")
-    if wk.startswith("Next 7"):
-        m_start = TODAY
-    else:
-        m_start = TODAY + ((7 - TODAY.weekday()) % 7 or 7) * ONE_DAY
-    m_key = f"{m_start.strftime('%Y-%m-%d')}|{mk}"
-    mar = load_marathon()
-    entry = mar.get(m_key)
-    fail_log = None
 
-    if st.button("Rebuild this week's list (replaces the saved one)" if entry
-                 else "Build this week's list", use_container_width=True):
-        bar = st.progress(0.0, text="Starting...")
-        top20, n_all, n_pool, note, log = build_marathon(m_start, 7, mk, bar)
-        bar.empty()
-        if top20:
-            entry = {"created": time.strftime("%d %b %H:%M", time.gmtime()),
-                     "market": mk, "reliable": reliable, "n_all": n_all,
-                     "n_pool": n_pool, "note": note, "log": log, "rows": top20}
-            mar[m_key] = entry
-            save_marathon(mar)
-        else:
-            fail_log = log
+def find_team(R, name):
+    if name in R["teams"]:
+        return R["teams"][name]
+    k = norm(name)
+    if k in R["keys"]:
+        return R["teams"][R["keys"][k]]
+    best = difflib.get_close_matches(k, list(R["keys"]), n=1, cutoff=0.85)
+    return R["teams"][R["keys"][best[0]]] if best else None
 
-    keys_sorted = sorted(mar.keys(), reverse=True)
-    with st.expander("Earlier marathon lists"):
-        if keys_sorted:
-            pick = st.selectbox("Saved lists", keys_sorted, key="mar_pick")
-            if st.button("Show this list"):
-                entry = mar[pick]
-                m_key = pick
-                mk = entry.get("market", mk)
-        else:
-            st.write("None saved yet.")
 
-    if fail_log is not None:
-        st.error("Could not build a list: no match with enough data was found. "
-                 "Here is what the app found each day:")
-        st.dataframe(pd.DataFrame(fail_log), hide_index=True, use_container_width=True)
-        st.caption("If every day shows 0 not started, the match sources did not "
-                   "answer. Tap 'Reload match data' in the sidebar (the >> arrow, "
-                   "top left) and try again. If days show matches but 0 rated, "
-                   "untick 'Reliable leagues only' in the sidebar.")
-    elif not entry:
-        st.info("No list for this week yet. Tap **Build this week's list**. "
-                "It can take a few minutes the first time.")
-    else:
-        mkey = "gg1" if entry["market"] == "GG" else "gg2"
-        mdf = pd.DataFrame(entry["rows"])
-        if mdf.empty:
-            st.warning("This saved list is empty. Tap the build button to make a new one.")
-        else:
-            mdf["Chance %"] = [round(cal_pct(x, mkey), 1) for x in mdf[mkey]]
-            lo = pd.Timestamp(mdf["iso"].min())
-            hi = min(pd.Timestamp(mdf["iso"].max()) + ONE_DAY, TODAY)
-            posts = []
-            if lo <= TODAY:
-                posts = [r for r in all_matches(lo.strftime("%Y-%m-%d"),
-                                                hi.strftime("%Y-%m-%d"))
-                         if r["state"] == "post" and r["score"]]
-            mdf["Score"] = [score_for(h, a, posts) or ""
-                            for h, a in zip(mdf["Home"], mdf["Away"])]
-            kk = 1 if entry["market"] == "GG" else 2
-            mdf["Result"] = [result_icon(s, kk) for s in mdf["Score"]]
-            mdf = mdf.sort_values("Chance %", ascending=False)
-            st.dataframe(mdf[["Match", "Date", "Chance %", "Score", "Result",
-                              "Competition", "Data"]],
-                         hide_index=True, use_container_width=True,
-                         column_config={"Chance %": CFGM})
-            done = mdf[mdf["Result"] != "–"]
-            hits = int((done["Result"] == "✅").sum())
-            c1, c2 = st.columns(2)
-            c1.metric("Landed so far", f"{hits}/{len(done)}" if len(done) else "–")
-            prob_all = float(np.prod(mdf["Chance %"] / 100))
-            c2.metric("Chance all land", f"{prob_all * 100:.4f}%",
-                      f"about 1 in {int(round(1 / prob_all)):,}" if prob_all > 0 else None,
-                      delta_color="off")
-            if entry.get("note"):
-                st.info(entry["note"])
-            st.caption(f"Built {entry['created']} UTC from {entry['n_all']} matches "
-                       f"({entry['n_pool']} with enough data). "
-                       "The 'chance all land' is the model's own number. "
-                       "Expect a few of the 20 to miss, so an accumulator on all "
-                       "20 almost never wins.")
-            if entry.get("log"):
-                with st.expander("How this list was built (day by day)"):
-                    st.dataframe(pd.DataFrame(entry["log"]), hide_index=True,
-                                 use_container_width=True)
-        ok, msg = save_banner()
-        (st.caption if ok else st.warning)(msg)
+def rate(R, h, a):
+    th, ta = find_team(R, h), find_team(R, a)
+    if not th or not ta or th[2] < MIN_TEAM_GAMES or ta[2] < MIN_TEAM_GAMES:
+        return None
+    lh = float(np.clip(th[0] * ta[1] * R["avg_h"], 0.35, 3.0))
+    la = float(np.clip(ta[0] * th[1] * R["avg_a"], 0.25, 2.6))
+    eh, ea = np.exp(-lh), np.exp(-la)
+    p1 = (1 - eh) * (1 - ea) * 100
+    p2 = (1 - eh * (1 + lh)) * (1 - ea * (1 + la)) * 100
+    bt = (th[3] + ta[3]) / 2 * 100
+    gg = float(np.clip(26.0 + 0.5 * (0.5 * p1 + 0.5 * bt), 1, 72))
+    gg2 = float(np.clip(6.5 + 0.5 * p2, 1, 40))
+    return {"lh": lh, "la": la, "bt": bt, "gg": gg, "gg2": gg2,
+            "games": min(th[2], ta[2])}
 
-# ======== History ========
-with tab_hist:
-    ok, msg = save_banner()
-    (st.success if ok else st.warning)(msg)
 
-    hist = load_history()
-    pending_h = [e for e in hist if not e.get("score")
-                 and pd.Timestamp(e["match_date"]) <= TODAY]
-    b1, b2 = st.columns(2)
-    manual = b1.button("🔄 Re-check results", use_container_width=True)
-    if pending_h and (manual or time.time() - st.session_state.get("last_auto", 0) > 600):
-        with st.spinner("Checking results on all sources..."):
-            n = check_results(hist)
-            save_history(hist)
-        st.session_state["last_auto"] = time.time()
-        if manual:
-            st.success(f"{n} new results found.")
-        hist = load_history()
+@st.cache_data(ttl=600, show_spinner=False)
+def load_pre(slugs, d0, d1):
+    s0, s1 = pd.Timestamp(d0), pd.Timestamp(d1)
 
-    if hist:
-        hdf = pd.DataFrame(hist)
-        if "comp" not in hdf.columns:
-            hdf["comp"] = ""
-        if "data" not in hdf.columns:
-            hdf["data"] = ""
-        hdf["comp"] = hdf["comp"].fillna("")
-        hdf["data"] = [infer_data(r) for r in hdf.to_dict("records")]
-        hdf["Match"] = hdf["home"] + " v " + hdf["away"]
-        hdf["Score"] = hdf["score"].fillna("")
-        hdf["GG2+ result"] = [result_icon(s, 2) for s in hdf["Score"]]
-        hdf["GG result"] = [result_icon(s, 1) for s in hdf["Score"]]
-        hdf["GG2+ %"] = [round(cal_pct(x, "gg2"), 1) for x in hdf["gg2"]]
-        hdf["GG %"] = [round(cal_pct(x, "gg1"), 1) for x in hdf["gg1"]]
-        hdf = hdf.sort_values(["match_date", "gg2"], ascending=[False, False])
+    def run(slug):
+        name, rows = fetch_window(slug, s0, s1, ("pre",))
+        return slug, name, rows
 
-        m1, m2 = st.columns(2)
-        for col, mkt, rc in ((m1, "GG2+", "GG2+ result"), (m2, "GG", "GG result")):
-            sub = hdf[hdf["picked"].str.contains(mkt, regex=False) & (hdf[rc] != "–")]
-            hits = int((sub[rc] == "✅").sum())
-            col.metric(f"{mkt} hit rate", f"{hits}/{len(sub)}" if len(sub) else "–",
-                       f"{hits / len(sub) * 100:.0f}%" if len(sub) else None,
-                       delta_color="off")
+    out = []
+    with ThreadPoolExecutor(16) as ex:
+        for slug, name, rows in ex.map(run, slugs):
+            for r in rows:
+                out.append((slug, name or slug, r[0], r[1], r[2]))
+    return out
 
-        t_picks, t_day, t_slips, t_perf = st.tabs(
-            ["Picks", "By day", "Slips", "📊 Performance"])
 
-        with t_picks:
-            disp = hdf[hdf["picked"] != "—"].rename(
-                columns={"match_date": "Date", "source": "From",
-                         "picked": "Picked for", "data": "Data"})
-            st.dataframe(
-                disp[["Match", "GG2+ %", "GG %", "Score", "GG2+ result", "GG result",
-                      "Date", "From", "Picked for", "Data"]],
-                hide_index=True, use_container_width=True,
-                column_config={"GG2+ %": CFG2, "GG %": CFG1})
-            st.caption("Percentages here are the adjusted ones. Older picks are "
-                       "re-adjusted with the current settings. Data marked "
-                       "'(inferred)' is my best guess for picks saved before the "
-                       "Data label existed.")
-            b2.download_button("⬇️ Download", hdf.to_csv(index=False).encode(),
-                               "gg_history.csv", "text/csv", use_container_width=True)
+def tsdb_pre(rated_slugs, d0, d1):
+    out = []
+    for d in pd.date_range(pd.Timestamp(d0), pd.Timestamp(d1)):
+        for e in tsdb_day(d.strftime("%Y-%m-%d")):
+            p = tsdb_parse(e)
+            if p and p[7] == "pre" and p[0] in rated_slugs:
+                out.append((p[0], p[1], p[2], p[3], p[4]))
+    return out
 
-        with t_day:
-            snap_all = load_snap()
-            days = sorted(snap_all.keys(), reverse=True)
-            if not days:
-                st.info("No daily lists saved yet. Open Daily picks to save one.")
-            else:
-                dsel = st.selectbox("Day", days)
-                ent = snap_all[dsel]
-                dd = pd.DataFrame(ent["rows"])
-                if dd.empty:
-                    st.info("That day has no saved matches.")
-                else:
-                    dd["GG2+ %"] = [round(cal_pct(x, "gg2"), 1) for x in dd["gg2"]]
-                    dd["GG %"] = [round(cal_pct(x, "gg1"), 1) for x in dd["gg1"]]
-                    d_ts = pd.Timestamp(dsel)
-                    posts_d = []
-                    if d_ts <= TODAY:
-                        posts_d = [r for r in all_matches(dsel, dsel)
-                                   if r["state"] == "post" and r["score"]]
-                    dd["Score"] = [score_for(h, a, posts_d) or ""
-                                   for h, a in zip(dd["Home"], dd["Away"])]
-                    dd["GG2+ result"] = [result_icon(s, 2) for s in dd["Score"]]
-                    dd["GG result"] = [result_icon(s, 1) for s in dd["Score"]]
-                    only_real = st.checkbox("Real data only", value=True, key="day_real")
-                    if only_real:
-                        dd = dd[dd["Data"].isin(REAL)]
-                    dd = dd.sort_values("GG %", ascending=False).head(40)
-                    st.dataframe(dd[["Match", "GG %", "GG2+ %", "Score", "GG result",
-                                     "GG2+ result", "Competition", "Data"]],
-                                 hide_index=True, use_container_width=True,
-                                 column_config={"GG2+ %": CFG2, "GG %": CFG1})
-                    st.caption(f"🔒 Rated at {ent['rows'][0].get('locked', '?')} (UTC). "
-                               "This is the list as it was saved, with scores added.")
 
-        with t_slips:
-            sl = hdf[hdf["source"] == "Slip"]
-            if sl.empty:
-                st.info("No slips saved yet. Upload a slip in My slip.")
-            else:
-                sdays = sorted(sl["saved"].unique(), reverse=True)
-                ssel = st.selectbox("Slip uploaded on", sdays)
-                s2 = sl[sl["saved"] == ssel].sort_values("GG %", ascending=False)
-                st.dataframe(
-                    s2.rename(columns={"picked": "Picked for", "data": "Data"})[
-                        ["Match", "GG %", "GG2+ %", "Score", "GG result",
-                         "GG2+ result", "Picked for", "Data"]],
-                    hide_index=True, use_container_width=True,
-                    column_config={"GG2+ %": CFG2, "GG %": CFG1})
-                st.caption("Every match from that slip. '—' means it was not one of "
-                           "the best 7.")
+# ---------------- Bookmaker odds (The Odds API) ----------------
+@st.cache_resource
+def odds_store():
+    return {}
 
-        with t_perf:
-            d_all = hdf[hdf["Score"] != ""].copy()
-            sc = d_all["Score"].astype(str).str.split("-", expand=True)
-            if sc.shape[1] >= 2:
-                d_all["h"] = pd.to_numeric(sc[0], errors="coerce")
-                d_all["a"] = pd.to_numeric(sc[1], errors="coerce")
-            else:
-                d_all["h"] = np.nan
-                d_all["a"] = np.nan
-            d_all = d_all.dropna(subset=["h", "a"])
-            d_all["hit2"] = ((d_all["h"] >= 2) & (d_all["a"] >= 2)).astype(int)
-            d_all["hit1"] = ((d_all["h"] >= 1) & (d_all["a"] >= 1)).astype(int)
-            cmap = comp_lookup(load_snap())
-            d_all["comp"] = [c if isinstance(c, str) and c else cmap.get((md, m), "Unknown")
-                             for c, md, m in zip(d_all["comp"], d_all["match_date"],
-                                                 d_all["Match"])]
-            d_all["data_grp"] = d_all["data"].str.replace(" (inferred)", "", regex=False)
-            d = d_all[~d_all["data_grp"].str.startswith(("Estimated", "Partial"))]
 
-            st.caption(f"{len(d)} saved matches with real data and a final score. "
-                       "'Predicted' is the raw model number, before adjusting. "
-                       "Rows with fewer than about 30 matches are mostly luck.")
-            if len(d) < 10:
-                st.info("Not enough results yet. Come back once more matches "
-                        "have been played and checked.")
-            else:
-                p1, p2, p3, p4 = st.tabs(["By chance", "Raise the minimum",
-                                          "By league", "By data"])
-                with p1:
-                    st.markdown("**GG2+: does a higher chance really hit more?**")
-                    st.dataframe(bin_table(d, "gg2", "hit2", GG2_EDGES, GG2_LABELS),
-                                 hide_index=True, use_container_width=True)
-                    st.markdown("**GG: does a higher chance really hit more?**")
-                    st.dataframe(bin_table(d, "gg1", "hit1", GG1_EDGES, GG1_LABELS),
-                                 hide_index=True, use_container_width=True)
-                    st.caption("If the Hit rate is far below Predicted, the model is "
-                               "over-confident in that range.")
-                with p2:
-                    st.markdown("**GG2+ if the minimum was higher**")
-                    st.dataframe(cut_table(d, "gg2", "hit2", GG2_CUTS),
-                                 hide_index=True, use_container_width=True)
-                    st.markdown("**GG if the minimum was higher**")
-                    st.dataframe(cut_table(d, "gg1", "hit1", GG1_CUTS),
-                                 hide_index=True, use_container_width=True)
-                    st.caption("A higher minimum keeps fewer picks. It only helps if "
-                               "the hit rate rises clearly and enough picks remain.")
-                with p3:
-                    min_n = st.number_input("Hide leagues with fewer matches than",
-                                            min_value=1, max_value=50, value=5)
-                    g = d.groupby("comp").agg(
-                        Matches=("hit1", "size"), GG2_hits=("hit2", "sum"),
-                        GG_hits=("hit1", "sum")).reset_index()
-                    g = g[g["Matches"] >= min_n]
-                    g["GG2+ rate %"] = (g["GG2_hits"] / g["Matches"] * 100).round(1)
-                    g["GG rate %"] = (g["GG_hits"] / g["Matches"] * 100).round(1)
-                    g = g.rename(columns={"comp": "League"}).sort_values(
-                        "Matches", ascending=False)
-                    st.dataframe(g[["League", "Matches", "GG2_hits", "GG2+ rate %",
-                                    "GG_hits", "GG rate %"]],
-                                 hide_index=True, use_container_width=True)
-                    st.caption("'Unknown' is older history saved before leagues were "
-                               "recorded. 'Slip' is matches from your uploaded slips.")
-                with p4:
-                    g = d_all.groupby("data_grp").agg(
-                        Matches=("hit1", "size"), GG2_hits=("hit2", "sum"),
-                        GG_hits=("hit1", "sum"), Pred_GG=("gg1", "mean"),
-                        Pred_GG2=("gg2", "mean")).reset_index()
-                    g["GG rate %"] = (g["GG_hits"] / g["Matches"] * 100).round(1)
-                    g["GG predicted %"] = g["Pred_GG"].round(1)
-                    g["GG2+ rate %"] = (g["GG2_hits"] / g["Matches"] * 100).round(1)
-                    g["GG2+ predicted %"] = g["Pred_GG2"].round(1)
-                    g = g.rename(columns={"data_grp": "Data used"})
-                    st.dataframe(g[["Data used", "Matches", "GG rate %",
-                                    "GG predicted %", "GG2+ rate %",
-                                    "GG2+ predicted %"]],
-                                 hide_index=True, use_container_width=True)
-                    st.caption("League files = rated from full seasons of results. "
-                               "Live results = from each team's last ~12 games. "
-                               "Partial and Estimated have little or no team data. "
-                               "'Not recorded' is older history from before this "
-                               "label existed.")
-    else:
-        st.info("Nothing saved yet. Slip analyses and strong daily picks are "
-                "saved here automatically.")
+@st.cache_data(ttl=1800, show_spinner=False)
+def odds_event_list(key):
+    """Upcoming soccer events with their ids. These calls are free."""
+    try:
+        r = requests.get(f"{ODDS_BASE}/sports", params={"apiKey": key},
+                         timeout=20, headers=HEADERS)
+    except Exception:
+        return None, 0
+    if r.status_code != 200:
+        return None, r.status_code
+    keys = [s["key"] for s in r.json()
+            if str(s.get("key", "")).startswith("soccer") and s.get("active")]
 
-    with st.expander("☁️ Backup (GitHub)", expanded=not GH_ON):
-        gs = _store()
-        names_seen = secret_names()
-        if GH_ON:
-            st.write(f"Saving to the '{GH_BRANCH}' branch of {GH_REPO}.")
-            if not GH_TOKEN.startswith(("github_pat_", "ghp_", "gho_", "ghs_")):
-                st.warning("The token does not look like a GitHub token (it should "
-                           "start with github_pat_). Check it in Secrets.")
-            if gs["last"]:
-                st.write(f"Last saved: {gs['last']}")
-            if gs["err"]:
-                st.warning(gs["err"])
-            t1, t2, t3 = st.columns(3)
-            if t1.button("Test connection", use_container_width=True):
-                with st.spinner("Testing..."):
-                    st.info(gh_test())
-            if t2.button("Load from GitHub", use_container_width=True):
-                with st.spinner("Loading..."):
-                    st.info(sync_from_github())
-            if t3.button("Save now", use_container_width=True):
-                with st.spinner("Saving..."):
-                    save_history(load_history())
-                    save_snap(load_snap())
-                    save_marathon(load_marathon())
-                st.info(save_banner()[1])
-        else:
-            st.write("**GitHub backup is OFF: the app cannot see GITHUB_TOKEN.**")
-            if names_seen:
-                st.write("Secrets the app can see (names only): " + ", ".join(names_seen))
-                st.write("If GITHUB_TOKEN is not in that list, the name is spelled "
-                         "differently. It must be exactly GITHUB_TOKEN.")
-            else:
-                st.write("The app can see no Secrets at all. Either nothing is saved "
-                         "in Secrets yet, or the text has a typo. Each line must look "
-                         "exactly like NAME = \"value\" with straight quotes.")
-            st.write("**Fix:** open your app, tap Manage app → ⋮ → Settings → "
-                     "Secrets, paste these two lines with your own token, and tap Save:")
-            st.code('GITHUB_TOKEN = "github_pat_paste-your-token-here"\n'
-                    'GITHUB_REPO = "TWENTY2-22/gg2plus-predictor"', language="toml")
-            st.caption("No token yet? Create one at "
-                       "github.com/settings/personal-access-tokens/new. Choose "
-                       "'Only select repositories' → gg2plus-predictor, and set "
-                       "Contents to Read and write. Never put the token in app.py.")
+    def one(k):
+        try:
+            rr = requests.get(f"{ODDS_BASE}/sports/{k}/events", params={"apiKey": key},
+                              timeout=20, headers=HEADERS)
+            return k, (rr.json() if rr.status_code == 200 else [])
+        except Exception:
+            return k, []
 
-    with st.expander("Restore saved history"):
-        up_h = st.file_uploader("Upload a downloaded history file (.csv)",
-                                type=["csv"], key="hist_up")
-        if up_h is not None:
+    out = []
+    with ThreadPoolExecutor(6) as ex:
+        for k, evs in ex.map(one, keys):
+            for e in evs or []:
+                try:
+                    out.append({"sport": k, "id": e["id"], "home": e["home_team"],
+                                "away": e["away_team"],
+                                "date": pd.to_datetime(e["commence_time"], utc=True)
+                                .tz_convert(None).strftime("%Y-%m-%d")})
+                except Exception:
+                    continue
+    return out, 200
+
+
+def find_event(evs, home, away, date):
+    d = pd.Timestamp(date)
+    for e in evs:
+        if abs((pd.Timestamp(e["date"]) - d).days) > 1:
+            continue
+        if same(home, e["home"]) and same(away, e["away"]):
+            return e
+    return None
+
+
+def fetch_btts(sport, event_id):
+    """Costs 1 credit. Returns (result or None, credits left, status)."""
+    try:
+        r = requests.get(
+            f"{ODDS_BASE}/sports/{sport}/events/{event_id}/odds",
+            params={"apiKey": ODDS_KEY, "regions": "eu", "markets": "btts",
+                    "oddsFormat": "decimal"}, timeout=25, headers=HEADERS)
+    except Exception:
+        return None, None, 0
+    left = r.headers.get("x-requests-remaining")
+    if r.status_code != 200:
+        return None, left, r.status_code
+    probs, best = [], 0.0
+    for b in r.json().get("bookmakers") or []:
+        for m in b.get("markets") or []:
+            if m.get("key") != "btts":
+                continue
+            y = n = None
+            for o in m.get("outcomes") or []:
+                nm = str(o.get("name", "")).lower()
+                if nm == "yes":
+                    y = o.get("price")
+                elif nm == "no":
+                    n = o.get("price")
             try:
-                old = pd.read_csv(up_h)
-                recs = []
-                for _, r in old.iterrows():
-                    recs.append({
-                        "key": str(r["key"]), "saved": str(r["saved"]),
-                        "match_date": str(r["match_date"]), "source": str(r["source"]),
-                        "comp": ("" if "comp" not in old.columns or pd.isna(r.get("comp"))
-                                 else str(r["comp"])),
-                        "data": ("" if "data" not in old.columns or pd.isna(r.get("data"))
-                                 else str(r["data"])),
-                        "ver": (1 if "ver" not in old.columns or pd.isna(r.get("ver"))
-                                else int(r["ver"])),
-                        "home": str(r["home"]), "away": str(r["away"]),
-                        "gg2": float(r["gg2"]), "gg1": float(r["gg1"]),
-                        "picked": str(r["picked"]),
-                        "hid": "" if pd.isna(r.get("hid")) else str(r["hid"]),
-                        "score": None if pd.isna(r.get("score")) else str(r["score"])})
-                add_history(recs)
-                st.success(f"{len(recs)} rows restored. Reload the page to see them.")
+                if y and n and float(y) > 1 and float(n) > 1:
+                    py, pn = 1 / float(y), 1 / float(n)
+                    probs.append(py / (py + pn))
+                    best = max(best, float(y))
             except Exception:
-                st.error("That file could not be read.")
-    st.caption("Without the GitHub backup, history and locked daily picks are cleared "
-               "whenever the app restarts, so download the history regularly.")
+                continue
+    if not probs:
+        return {"mkt": None, "best": None, "books": 0}, left, 200
+    return {"mkt": float(np.median(probs) * 100), "best": best,
+            "books": len(probs)}, left, 200
 
-# ======== Backtest ========
-with tab_bt:
-    st.markdown("**How good can the model really be?** This replays thousands of past "
-                "matches from your data files in date order. Each match is rated using "
-                "only the games played **before** it, then compared with what happened. "
-                "It is a fair test, because the model never sees the result first.")
-    if st.button("Run backtest", use_container_width=True):
-        with st.spinner("Replaying past matches (about a minute)..."):
-            st.session_state["bt_df"] = run_backtest()
-            st.session_state["bt_done"] = True
-    if st.session_state.get("bt_done"):
-        bdf = st.session_state.get("bt_df")
-        if bdf is None or bdf.empty:
-            st.warning("The data files have no dates, so the backtest could not run.")
+
+# ---------------- Page ----------------
+st.title("🌍 Leagues and odds")
+st.caption("Saved match history for every league ESPN lists, plus extra leagues from "
+           "TheSportsDB, with a bookmaker odds check on the top picks.")
+
+db = load_db()
+c1, c2 = st.columns(2)
+b_build = c1.button("Build league history (first time: 3-5 min)", use_container_width=True)
+b_upd = c2.button("Update (last 7 days)", use_container_width=True)
+b_more = st.button("Add more leagues from TheSportsDB (3-4 min)", use_container_width=True)
+msg_box = st.empty()
+
+if b_build or b_upd:
+    bar = st.progress(0.0, text="Starting...")
+    db = update_db(db, BUILD_DAYS if b_build else 7, bar)
+    if b_upd and db.get("tsdb"):
+        db, _ = update_tsdb(db, 7, None, only_existing=True)
+    bar.empty()
+    ok, msg = save_db(db)
+    if ok:
+        msg_box.success("League history updated. " + msg)
+    else:
+        msg_box.warning("League history updated here. " + msg)
+elif b_more:
+    if not db.get("leagues"):
+        msg_box.warning("Tap 'Build league history' first, so duplicates of ESPN "
+                        "leagues can be filtered out.")
+    else:
+        bar = st.progress(0.0, text="Starting...")
+        db, added = update_tsdb(db, TSDB_DAYS, bar)
+        bar.empty()
+        ok, msg = save_db(db)
+        text = f"{added} new leagues found. " + msg
+        if ok:
+            msg_box.success(text)
         else:
-            n = len(bdf)
-            c1, c2, c3 = st.columns(3)
-            c1.metric("Matches tested", f"{n:,}")
-            c2.metric("GG in all matches", f"{bdf['y1'].mean() * 100:.1f}%")
-            c3.metric("GG2+ in all matches", f"{bdf['y2'].mean() * 100:.1f}%")
+            msg_box.warning(text)
 
-            st.markdown("**GG: hit rate of the top picks, by method**")
-            rows = []
-            for frac in (0.02, 0.05, 0.10, 0.20, 0.30, 0.50):
-                m = max(int(n * frac), 1)
-                r = {"Top share of matches": f"{int(frac * 100)}%", "Picks": m}
-                for name, colname in (("Goals model only", "p1"),
-                                      ("Team GG habit only", "bt"),
-                                      ("Blend (used now)", "bl")):
-                    top = bdf.sort_values(colname, ascending=False).head(m)
-                    r[name] = round(float(top["y1"].mean()) * 100, 1)
-                rows.append(r)
-            st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
-            st.caption("Read across a row: it is the hit rate if you only took that "
-                       "share of matches, ranked by each method. If 'Blend' is higher "
-                       "than 'Goals model only', the new method helps. The top "
-                       "few percent are the strongest picks, but are also a small "
-                       "sample, so they swing more.")
+leagues = db.get("leagues", {})
+ratings = build_ratings(db)
 
-            st.markdown("**GG: hit rate by blended chance (raw numbers)**")
-            bb = bin_table(bdf, "bl", "y1", [0, 45, 50, 55, 60, 65, 101],
-                           ["<45", "45-50", "50-55", "55-60", "60-65", "65+"])
-            st.dataframe(bb, hide_index=True, use_container_width=True)
+if leagues and db.get("updated") and not (b_build or b_upd or b_more) \
+        and not st.session_state.get("auto_done"):
+    try:
+        age = (pd.Timestamp.utcnow().tz_localize(None) - pd.Timestamp(db["updated"])
+               ) / pd.Timedelta(hours=1)
+    except Exception:
+        age = 0
+    st.session_state["auto_done"] = True
+    if age > 24:
+        with st.spinner("Adding the last few days of results..."):
+            db = update_db(db, 7)
+            if db.get("tsdb"):
+                db, _ = update_tsdb(db, 7, None, only_existing=True)
+            save_db(db)
+        leagues = db.get("leagues", {})
+        ratings = build_ratings(db)
 
-            st.markdown("**GG2+: hit rate by chance (goals model)**")
-            b2_ = bin_table(bdf, "p2", "y2", [0, 8, 12, 16, 20, 25, 101],
-                            ["<8", "8-12", "12-16", "16-20", "20-25", "25+"])
-            st.dataframe(b2_, hide_index=True, use_container_width=True)
-            st.caption("This is the honest ceiling. Whatever hit rate the best rows "
-                       "show here is roughly what to expect from the top picks, "
-                       "before luck. It only covers leagues in your data files, "
-                       "and no odds are used.")
+n_use = len(ratings)
+n_tsdb = sum(1 for s in ratings if s.startswith("tsdb."))
+africa_use = sorted(s for s in ratings if is_africa(s, ratings[s]["name"]))
+africa_any = sorted(s for s in leagues if is_africa(s, leagues[s]["name"]))
+total_matches = sum(len(L["m"]) for L in leagues.values())
 
-with st.expander("How it works"):
-    st.markdown("""
-**GG2+** means both teams score at least 2 goals each. **GG** means both teams
-score at least 1. The app estimates each team's goals from past results with a
-Poisson model. For GG it also looks at how often each team's matches had both teams
-scoring, and blends the two. The raw numbers are over-confident, so the percentages
-you see are pulled toward the real average (and tuned from your own History once
-it has 40+ finished picks). Matches and results come from every league ESPN lists,
-plus TheSportsDB and, if a key is added, API-Football. Every match gets a Data label
-showing how much real team data was behind it. A day's picks lock on match day.
-These are chances, not guarantees.
-""")
+m1, m2, m3 = st.columns(3)
+m1.metric("Leagues saved", n_use, f"goal {GOAL_LEAGUES}", delta_color="off")
+m2.metric("African leagues", len(africa_use))
+m3.metric("Matches saved", f"{total_matches:,}")
+if not leagues:
+    st.info("Nothing saved yet. Tap **Build league history** and keep this page open "
+            "until it finishes.")
+else:
+    if n_use >= GOAL_LEAGUES:
+        st.success(f"✅ {n_use} leagues have enough saved history to be rated "
+                   f"({MIN_LEAGUE_MATCHES}+ matches each), {n_tsdb} of them from TheSportsDB.")
+    else:
+        st.warning(f"{n_use} of {GOAL_LEAGUES} leagues are rated so far. Leagues in "
+                   "their off-season, or ones with few results, need more matches. "
+                   "Try 'Add more leagues from TheSportsDB'.")
+    st.caption(f"Last updated {db.get('updated', '?')} UTC. "
+               + ("Saved to GitHub." if GH_ON else "No GitHub backup, so it is lost on restart."))
+    with st.expander("All saved leagues"):
+        rows = []
+        for s, L in sorted(leagues.items(), key=lambda kv: -len(kv[1]["m"])):
+            rows.append({"League": L["name"], "Code": s,
+                         "Source": "TheSportsDB" if s.startswith("tsdb.") else "ESPN",
+                         "Region": "Africa" if is_africa(s, L["name"]) else "Other",
+                         "Matches": len(L["m"]),
+                         "Rated": "✅" if s in ratings else "needs more"})
+        st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+    if africa_any:
+        st.caption("African competitions found: " + ", ".join(
+            leagues[s]["name"] for s in africa_any[:20]))
+    else:
+        st.caption("No African competitions have saved matches yet.")
+
+# ---------------- Picks ----------------
+st.markdown("---")
+st.subheader("Picks from the saved leagues")
+if not ratings:
+    st.info("Picks appear once at least one league is rated.")
+else:
+    period = st.selectbox("Period", ["Today", "Tomorrow", "Next 3 days"])
+    f1, f2 = st.columns(2)
+    africa_only = f1.checkbox("Africa only", value=False)
+    agree = f2.checkbox("Both signals must agree", value=True)
+    min_gg = st.slider("GG is strong from (%)", 40, 75, 55)
+    today = pd.Timestamp.today().normalize()
+    d0 = today
+    d1 = {"Today": today, "Tomorrow": today + ONE_DAY,
+          "Next 3 days": today + 3 * ONE_DAY}[period]
+    if period == "Tomorrow":
+        d0 = d1
+    with st.spinner("Loading upcoming matches..."):
+        espn_slugs = tuple(sorted(s for s in ratings if not s.startswith("tsdb.")))
+        pre = load_pre(espn_slugs, d0.strftime("%Y-%m-%d"), d1.strftime("%Y-%m-%d"))
+        tsdb_slugs = {s for s in ratings if s.startswith("tsdb.")}
+        if tsdb_slugs:
+            pre = list(pre) + tsdb_pre(tsdb_slugs, d0, d1)
+    out = []
+    for slug, lname, date, h, a in pre:
+        r = rate(ratings[slug], h, a)
+        if not r:
+            continue
+        out.append({"Match": f"{h} v {a}", "League": lname, "Date": date,
+                    "Region": "Africa" if is_africa(slug, lname) else "Other",
+                    "GG %": round(r["gg"], 1), "GG2+ %": round(r["gg2"], 1),
+                    "Team GG %": round(r["bt"], 1),
+                    "Exp. goals": f"{r['lh']:.1f} - {r['la']:.1f}",
+                    "Games": r["games"], "home": h, "away": a})
+    st.caption(f"{len(pre)} upcoming matches in rated leagues, {len(out)} with enough "
+               "history for both teams.")
+    if not out:
+        st.info("No rated matches for this period. Try 'Next 3 days'.")
+    else:
+        df = pd.DataFrame(out).drop_duplicates(subset=["Date", "home", "away"])
+        view = df[df["Region"] == "Africa"] if africa_only else df
+        strong = view["GG %"] >= min_gg
+        if agree:
+            strong = strong & (view["Team GG %"] >= 55)
+        shown = view[strong].sort_values("GG %", ascending=False).head(20).copy()
+
+        # ---------- odds check ----------
+        store = odds_store()
+        shown["Market GG %"] = np.nan
+        shown["Best Yes odds"] = np.nan
+        shown["Bookmakers"] = 0
+        shown["_ev"] = None
+        evs, ev_status = (None, 0)
+        if ODDS_KEY and not shown.empty:
+            evs, ev_status = odds_event_list(ODDS_KEY)
+        if not ODDS_KEY:
+            st.info("Odds check is off. Add ODDS_API_KEY in Secrets (free key from "
+                    "the-odds-api.com) to compare these picks with bookmaker odds.")
+        elif evs is None:
+            st.warning(f"Could not load the odds list (status {ev_status}). "
+                       "Check ODDS_API_KEY in Secrets.")
+        elif not shown.empty:
+            for i, r in shown.iterrows():
+                ev = find_event(evs, r["home"], r["away"], r["Date"])
+                shown.at[i, "_ev"] = ev
+            n_listed = int(shown["_ev"].notna().sum())
+            st.caption(f"{n_listed} of these {len(shown)} matches are listed by bookmakers. "
+                       "Small and African leagues often are not.")
+            n_fetch = st.slider("How many top picks to fetch odds for", 1, 15, 8)
+            if st.button(f"Get odds for the top {n_fetch} (1 credit each)",
+                         use_container_width=True):
+                for _, r in shown.head(n_fetch).iterrows():
+                    ev = r["_ev"]
+                    if not isinstance(ev, dict):
+                        continue
+                    key = (ev["sport"], ev["id"])
+                    if key in store and time.time() - store[key][0] < 21600:
+                        continue
+                    res, left, code = fetch_btts(ev["sport"], ev["id"])
+                    if left is not None:
+                        st.session_state["odds_left"] = left
+                    if res is not None:
+                        store[key] = (time.time(), res)
+                    if code in (401, 429):
+                        st.warning("The odds service refused the request "
+                                   f"(status {code}). Check the key or your credits.")
+                        break
+            for i, r in shown.iterrows():
+                ev = r["_ev"]
+                if isinstance(ev, dict):
+                    got = store.get((ev["sport"], ev["id"]))
+                    if got and got[1].get("mkt") is not None:
+                        shown.at[i, "Market GG %"] = round(got[1]["mkt"], 1)
+                        shown.at[i, "Best Yes odds"] = round(got[1]["best"], 2)
+                        shown.at[i, "Bookmakers"] = got[1]["books"]
+            if st.session_state.get("odds_left") is not None:
+                st.caption(f"Odds credits left this month: {st.session_state['odds_left']}")
+
+        shown["Edge"] = (shown["GG %"] - shown["Market GG %"]).round(1)
+        shown["Blend %"] = (0.5 * shown["GG %"] + 0.5 * shown["Market GG %"]).round(1)
+        have_odds = shown["Market GG %"].notna().any()
+        table = shown
+        if have_odds:
+            min_mkt = st.slider("Market must also rate GG at least (%)", 40, 70, 55)
+            only_mkt = st.checkbox("Show only picks the market agrees with", value=False)
+            if only_mkt:
+                table = shown[shown["Market GG %"] >= min_mkt]
+            table = table.sort_values("Blend %", ascending=False, na_position="last")
+
+        if table.empty:
+            st.info("No strong GG matches for this selection. Untick 'Both signals must "
+                    "agree' or lower the minimum to see more. Skipping is reasonable.")
+        else:
+            cols = ["Match", "League", "Date", "GG %", "GG2+ %", "Team GG %",
+                    "Exp. goals", "Games"]
+            if have_odds:
+                cols += ["Market GG %", "Edge", "Blend %", "Best Yes odds", "Bookmakers"]
+            st.dataframe(table[cols], hide_index=True, use_container_width=True)
+            if have_odds:
+                st.caption("Market GG % is the bookmakers' chance with their margin "
+                           "removed. Edge = model minus market. The market is usually "
+                           "closer to the truth, so a big positive edge is as likely a "
+                           "model mistake as a bargain. Blend % averages the two.")
+        with st.expander("Best GG2+ (rarer, usually 12-25%)"):
+            s2 = view.sort_values("GG2+ %", ascending=False).head(10)
+            st.dataframe(s2[["Match", "League", "Date", "GG2+ %", "GG %", "Games"]],
+                         hide_index=True, use_container_width=True)
+
+        # keep market numbers on saved picks
+        if have_odds:
+            saved, ok_read = load_picks()
+            if ok_read:
+                idx = {p["key"]: p for p in saved}
+                upd = False
+                for _, r in shown[shown["Market GG %"].notna()].iterrows():
+                    p = idx.get(f"{r['Date']}|{r['home']}|{r['away']}")
+                    if p is not None and p.get("mkt") != float(r["Market GG %"]):
+                        p["mkt"] = float(r["Market GG %"])
+                        p["odds"] = float(r["Best Yes odds"])
+                        upd = True
+                if upd:
+                    save_picks(saved)
+
+        # save today's strong picks once, so they can be checked later
+        if period == "Today" and not shown.empty:
+            saved, ok_read = load_picks()
+            if ok_read:
+                have = {p["key"] for p in saved}
+                new = []
+                for _, r in df[(df["GG %"] >= min_gg)
+                               & (df["Team GG %"] >= (55 if agree else 0))].iterrows():
+                    key = f"{r['Date']}|{r['home']}|{r['away']}"
+                    if key not in have:
+                        new.append({"key": key, "date": r["Date"], "home": r["home"],
+                                    "away": r["away"], "league": r["League"],
+                                    "gg": float(r["GG %"]), "gg2": float(r["GG2+ %"]),
+                                    "bt": float(r["Team GG %"]),
+                                    "africa": r["Region"] == "Africa"})
+                if new:
+                    save_picks(saved + new)
+
+# ---------------- Saved picks and results ----------------
+st.markdown("---")
+st.subheader("Saved picks and results")
+saved, ok_read = load_picks()
+if not ok_read:
+    st.warning("Could not read the saved picks from GitHub just now.")
+elif not saved:
+    st.info("No picks saved yet. Open this page on match day with 'Today' selected.")
+else:
+    by_date = {}
+    for L in leagues.values():
+        for d, h, a, hg, ag in L["m"]:
+            by_date.setdefault(d, []).append((h, a, hg, ag))
+    recs = []
+    for p in saved:
+        score = ""
+        d = pd.Timestamp(p["date"])
+        for off in (0, -1, 1):
+            for h, a, hg, ag in by_date.get((d + off * ONE_DAY).strftime("%Y-%m-%d"), []):
+                if same(p["home"], h) and same(p["away"], a):
+                    score = f"{hg}-{ag}"
+                    break
+            if score:
+                break
+        gg_i = gg2_i = "–"
+        if score:
+            hg, ag = (int(x) for x in score.split("-"))
+            gg_i = "✅" if hg >= 1 and ag >= 1 else "❌"
+            gg2_i = "✅" if hg >= 2 and ag >= 2 else "❌"
+        recs.append({"Date": p["date"], "Match": f"{p['home']} v {p['away']}",
+                     "League": p["league"], "GG %": round(p["gg"], 1),
+                     "GG2+ %": round(p["gg2"], 1),
+                     "Market %": round(p["mkt"], 1) if p.get("mkt") is not None else None,
+                     "Score": score, "GG": gg_i, "GG2+": gg2_i})
+    rdf = pd.DataFrame(recs).sort_values("Date", ascending=False)
+    done = rdf[rdf["GG"] != "–"]
+    k1, k2 = st.columns(2)
+    k1.metric("GG hit rate", f"{int((done['GG'] == '✅').sum())}/{len(done)}"
+              if len(done) else "–")
+    k2.metric("GG2+ hit rate", f"{int((done['GG2+'] == '✅').sum())}/{len(done)}"
+              if len(done) else "–")
+    mk_done = done[done["Market %"].notna() & (done["Market %"] >= 55)]
+    if len(mk_done):
+        st.metric("GG hit rate when the market also said 55%+",
+                  f"{int((mk_done['GG'] == '✅').sum())}/{len(mk_done)}")
+    st.dataframe(rdf[["Date", "Match", "League", "GG %", "GG2+ %", "Market %",
+                      "Score", "GG", "GG2+"]],
+                 hide_index=True, use_container_width=True)
+    st.caption("Scores fill in after you tap 'Update (last 7 days)' once the matches "
+               "have finished. '–' means not played yet or not found.")
