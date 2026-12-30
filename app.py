@@ -710,13 +710,11 @@ if leagues and db.get("updated") and not (b_build or b_upd or b_more) \
 
 n_use = len(ratings)
 n_tsdb = sum(1 for s in ratings if s.startswith("tsdb."))
-africa_use = sorted(s for s in ratings if is_africa(s, ratings[s]["name"]))
-africa_any = sorted(s for s in leagues if is_africa(s, leagues[s]["name"]))
 total_matches = sum(len(L["m"]) for L in leagues.values())
 
 m1, m2, m3 = st.columns(3)
-m1.metric("Leagues saved", n_use, f"goal {GOAL_LEAGUES}", delta_color="off")
-m2.metric("African leagues", len(africa_use))
+m1.metric("Leagues rated", n_use, f"goal {GOAL_LEAGUES}", delta_color="off")
+m2.metric("Leagues saved", len(leagues))
 m3.metric("Matches saved", f"{total_matches:,}")
 
 # ---- Fetch debug (helps if counts stay at 0) ----
@@ -762,15 +760,9 @@ else:
         for s, L in sorted(leagues.items(), key=lambda kv: -len(kv[1]["m"])):
             rows.append({"League": L["name"], "Code": s,
                          "Source": "TheSportsDB" if s.startswith("tsdb.") else "ESPN",
-                         "Region": "Africa" if is_africa(s, L["name"]) else "Other",
                          "Matches": len(L["m"]),
                          "Rated": "✅" if s in ratings else "needs more"})
         st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
-    if africa_any:
-        st.caption("African competitions found: " + ", ".join(
-            leagues[s]["name"] for s in africa_any[:20]))
-    else:
-        st.caption("No African competitions have saved matches yet.")
 
 # ---------------- Picks ----------------
 st.markdown("---")
@@ -778,45 +770,113 @@ st.subheader("Picks from the saved leagues")
 if not ratings:
     st.info("Picks appear once at least one league is rated.")
 else:
-    period = st.selectbox("Period", ["Today", "Tomorrow", "Next 3 days"])
-    f1, f2 = st.columns(2)
-    africa_only = f1.checkbox("Africa only", value=False)
-    agree = f2.checkbox("Both signals must agree", value=True)
+    period = st.selectbox(
+        "Period",
+        ["Yesterday", "Today", "Tomorrow", "Next 3 days"],
+        index=1,
+    )
+    agree = st.checkbox("Both signals must agree", value=True)
     min_gg = st.slider("GG is strong from (%)", 40, 75, 55)
     today = pd.Timestamp.today().normalize()
-    d0 = today
-    d1 = {"Today": today, "Tomorrow": today + ONE_DAY,
-          "Next 3 days": today + 3 * ONE_DAY}[period]
-    if period == "Tomorrow":
-        d0 = d1
-    with st.spinner("Loading upcoming matches..."):
+    if period == "Yesterday":
+        d0 = d1 = today - ONE_DAY
+        load_states = ("post",)  # finished matches
+    elif period == "Today":
+        d0 = d1 = today
+        load_states = ("pre", "post")
+    elif period == "Tomorrow":
+        d0 = d1 = today + ONE_DAY
+        load_states = ("pre",)
+    else:  # Next 3 days
+        d0 = today
+        d1 = today + 3 * ONE_DAY
+        load_states = ("pre",)
+
+    with st.spinner("Loading matches..."):
         espn_slugs = tuple(sorted(s for s in ratings if not s.startswith("tsdb.")))
-        pre = load_pre(espn_slugs, d0.strftime("%Y-%m-%d"), d1.strftime("%Y-%m-%d"))
-        tsdb_slugs = {s for s in ratings if s.startswith("tsdb.")}
-        if tsdb_slugs:
-            pre = list(pre) + tsdb_pre(tsdb_slugs, d0, d1)
+        # Upcoming / scheduled
+        pre = []
+        if "pre" in load_states:
+            pre = list(load_pre(espn_slugs, d0.strftime("%Y-%m-%d"), d1.strftime("%Y-%m-%d")))
+            tsdb_slugs = {s for s in ratings if s.startswith("tsdb.")}
+            if tsdb_slugs:
+                pre = pre + tsdb_pre(tsdb_slugs, d0, d1)
+        # Finished (from saved history + live ESPN post for the window)
+        post_rows = []
+        if "post" in load_states:
+            d0s, d1s = d0.strftime("%Y-%m-%d"), d1.strftime("%Y-%m-%d")
+            for slug, L in leagues.items():
+                if slug not in ratings:
+                    continue
+                for m in L["m"]:
+                    if d0s <= m[0] <= d1s:
+                        post_rows.append((slug, L["name"], m[0], m[1], m[2], m[3], m[4]))
+            # also try live ESPN post for the window (catches games not yet in DB)
+            def _post_one(slug):
+                name, rows = fetch_window(slug, d0, d1, ("post",))
+                return slug, name, rows
+            with ThreadPoolExecutor(12) as ex:
+                for slug, name, rows in ex.map(_post_one, espn_slugs):
+                    for r in rows:
+                        post_rows.append((slug, name or slug, r[0], r[1], r[2],
+                                          r[3] if r[3] is not None else None,
+                                          r[4] if r[4] is not None else None))
+
     out = []
+    seen_keys = set()
+    # finished first so scores are available
+    for item in post_rows:
+        slug, lname, date, h, a = item[0], item[1], item[2], item[3], item[4]
+        hg = item[5] if len(item) > 5 else None
+        ag = item[6] if len(item) > 6 else None
+        key = (date, norm(h), norm(a))
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        r = rate(ratings[slug], h, a)
+        if not r:
+            continue
+        score = f"{int(hg)}-{int(ag)}" if hg is not None and ag is not None else ""
+        gg_hit = gg2_hit = "–"
+        if score:
+            try:
+                g1, g2 = (int(x) for x in score.split("-"))
+                gg_hit = "✅" if g1 >= 1 and g2 >= 1 else "❌"
+                gg2_hit = "✅" if g1 >= 2 and g2 >= 2 else "❌"
+            except Exception:
+                pass
+        out.append({"Match": f"{h} v {a}", "League": lname, "Date": date,
+                    "GG %": round(r["gg"], 1), "GG2+ %": round(r["gg2"], 1),
+                    "Team GG %": round(r["bt"], 1),
+                    "Exp. goals": f"{r['lh']:.1f} - {r['la']:.1f}",
+                    "Games": r["games"], "home": h, "away": a,
+                    "Score": score, "GG": gg_hit, "GG2+": gg2_hit})
     for slug, lname, date, h, a in pre:
+        key = (date, norm(h), norm(a))
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
         r = rate(ratings[slug], h, a)
         if not r:
             continue
         out.append({"Match": f"{h} v {a}", "League": lname, "Date": date,
-                    "Region": "Africa" if is_africa(slug, lname) else "Other",
                     "GG %": round(r["gg"], 1), "GG2+ %": round(r["gg2"], 1),
                     "Team GG %": round(r["bt"], 1),
                     "Exp. goals": f"{r['lh']:.1f} - {r['la']:.1f}",
-                    "Games": r["games"], "home": h, "away": a})
-    st.caption(f"{len(pre)} upcoming matches in rated leagues, {len(out)} with enough "
-               "history for both teams.")
+                    "Games": r["games"], "home": h, "away": a,
+                    "Score": "", "GG": "–", "GG2+": "–"})
+
+    st.caption(f"{len(out)} rated matches in this period "
+               f"({sum(1 for x in out if x['Score'])} with a final score).")
     if not out:
-        st.info("No rated matches for this period. Try 'Next 3 days'.")
+        st.info("No rated matches for this period. Try another day or build more history.")
     else:
         df = pd.DataFrame(out).drop_duplicates(subset=["Date", "home", "away"])
-        view = df[df["Region"] == "Africa"] if africa_only else df
+        view = df
         strong = view["GG %"] >= min_gg
         if agree:
             strong = strong & (view["Team GG %"] >= 55)
-        shown = view[strong].sort_values("GG %", ascending=False).head(20).copy()
+        shown = view[strong].sort_values("GG %", ascending=False).head(25).copy()
 
         # ---------- odds check ----------
         store = odds_store()
@@ -839,7 +899,7 @@ else:
                 shown.at[i, "_ev"] = ev
             n_listed = int(shown["_ev"].notna().sum())
             st.caption(f"{n_listed} of these {len(shown)} matches are listed by bookmakers. "
-                       "Small and African leagues often are not.")
+                       "Smaller leagues are often missing.")
             n_fetch = st.slider("How many top picks to fetch odds for", 1, 15, 8)
             if st.button(f"Get odds for the top {n_fetch} (1 credit each)",
                          use_container_width=True):
@@ -887,6 +947,9 @@ else:
         else:
             cols = ["Match", "League", "Date", "GG %", "GG2+ %", "Team GG %",
                     "Exp. goals", "Games"]
+            # show final score + hit markers when looking at finished games
+            if table["Score"].astype(str).str.len().gt(0).any():
+                cols += ["Score", "GG", "GG2+"]
             if have_odds:
                 cols += ["Market GG %", "Edge", "Blend %", "Best Yes odds", "Bookmakers"]
             st.dataframe(table[cols], hide_index=True, use_container_width=True)
@@ -897,8 +960,10 @@ else:
                            "model mistake as a bargain. Blend % averages the two.")
         with st.expander("Best GG2+ (rarer, usually 12-25%)"):
             s2 = view.sort_values("GG2+ %", ascending=False).head(10)
-            st.dataframe(s2[["Match", "League", "Date", "GG2+ %", "GG %", "Games"]],
-                         hide_index=True, use_container_width=True)
+            gg2_cols = ["Match", "League", "Date", "GG2+ %", "GG %", "Games"]
+            if "Score" in s2.columns and s2["Score"].astype(str).str.len().gt(0).any():
+                gg2_cols += ["Score", "GG2+"]
+            st.dataframe(s2[gg2_cols], hide_index=True, use_container_width=True)
 
         # keep market numbers on saved picks
         if have_odds:
@@ -928,8 +993,7 @@ else:
                         new.append({"key": key, "date": r["Date"], "home": r["home"],
                                     "away": r["away"], "league": r["League"],
                                     "gg": float(r["GG %"]), "gg2": float(r["GG2+ %"]),
-                                    "bt": float(r["Team GG %"]),
-                                    "africa": r["Region"] == "Africa"})
+                                    "bt": float(r["Team GG %"])})
                 if new:
                     save_picks(saved + new)
 
